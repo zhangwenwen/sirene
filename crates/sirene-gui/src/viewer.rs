@@ -1030,6 +1030,9 @@ impl Viewer {
                     return false;
                 }
             };
+            if project && this.update(cx,|v,_|v.doc.project.as_ref().is_some_and(|p|p.folder())&&v.doc.path.as_ref()==Some(&path)).unwrap_or(false){
+                let _=this.update(cx,|v,cx|v.report_error(sirene_core::Error::new("Choose a different file for the packed copy"),cx));return false;
+            }
             if project && !crate::project::is_project(&path) {
                 let error = sirene_core::Error::new("choose a .sirene filename to save a project");
                 let _ = this.update(cx, |v, cx| v.report_error(error, cx));

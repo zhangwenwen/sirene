@@ -7152,8 +7152,10 @@ name = "sirene-gui"
 version = "0.10.2-dev"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures",
  "gpui-kit",
+ "image",
  "log",
  "lsp-types",
  "miniz_oxide 0.9.1",

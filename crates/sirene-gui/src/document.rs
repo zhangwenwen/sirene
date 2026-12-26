@@ -219,7 +219,7 @@ impl Document {
         if path.as_deref().is_some_and(is_project) {
             let mut doc = Self::from_source(None, String::new());
             doc.path = path;
-            match Project::decode(&source) {
+            match Project::decode_at(&source, doc.path.as_deref().unwrap_or(Path::new("."))) {
                 Ok(project) => doc.use_project(project),
                 Err(error) => doc.read_error = Some(error),
             }
@@ -279,6 +279,9 @@ impl Document {
 
     /// Why drawing edits are off for this diagram's type, when they are (LANGS-5).
     pub fn read_only(&self) -> Option<&'static str> {
+        if self.card().is_some() {
+            return Some("Edit this card in the source pane");
+        }
         if self.package {
             return Some(PACKAGE_READ_ONLY);
         }
@@ -468,7 +471,21 @@ impl Document {
         self.reparse();
     }
 
+    pub(crate) fn card(&self) -> Option<&project::Graph> {
+        self.project
+            .as_ref()
+            .and_then(|p| p.graphs.get(p.active))
+            .filter(|g| g.card())
+    }
+
     pub(crate) fn reparse(&mut self) {
+        if self.card().is_some() {
+            self.chart = Default::default();
+            self.other = None;
+            self.problems.clear();
+            self.theme = Default::default();
+            return;
+        }
         (self.chart, self.other, self.problems, self.theme) = parse(&self.source, self.lang());
         if let Some(p) = &self.project {
             project::apply_folds(&p.graphs[p.active].folds, &mut self.chart);
@@ -676,7 +693,12 @@ impl Document {
             return false;
         }
         if let Some(p) = &mut self.project {
-            p.graphs[p.active].source.clone_from(&source);
+            let file = p.graphs[p.active].file.clone();
+            for (i, g) in p.graphs.iter_mut().enumerate() {
+                if i == p.active || (file.is_some() && file == g.file) {
+                    g.source.clone_from(&source);
+                }
+            }
             self.source = source;
             self.reparse();
             return true;
@@ -711,7 +733,7 @@ impl Document {
     /// Whether the text differs from the saved text (WYSIWY-3).
     pub fn is_edited(&self) -> bool {
         if let Some(p) = &self.project {
-            return p.graphs != p.saved_graphs;
+            return p.graphs != p.saved_graphs || p.directories != p.saved_directories;
         }
         if self.path.as_deref().is_some_and(is_project) {
             return !self.source.is_empty();
@@ -728,7 +750,12 @@ impl Document {
         // This runs every 500ms: skip reading a file whose metadata has not moved, and compare
         // the text before parsing it.
         let stamp = Stamp::of(path);
-        if let (Some(old), Some(new)) = (&self.stamp, &stamp)
+        let external = self.project.as_ref().is_some_and(|p| p.files_changed(path));
+        if external && self.disk_changed && self.is_edited() {
+            return Disk::Unchanged;
+        }
+        if !external
+            && let (Some(old), Some(new)) = (&self.stamp, &stamp)
             && old.holds(new)
         {
             return Disk::Unchanged;
@@ -748,7 +775,8 @@ impl Document {
             return Disk::Reloaded;
         }
         let (text, error) = Self::read_text(path);
-        if text == self.saved
+        if !external
+            && text == self.saved
             && error.as_ref().map(Error::report) == self.read_error.as_ref().map(Error::report)
         {
             self.stamp = stamp;
@@ -757,6 +785,19 @@ impl Document {
         let mut next = Self::from_source(Some(path.clone()), text);
         next.read_error = error.or(next.read_error);
         next.stamp = stamp.clone();
+
+        if external && next.read_error.is_some() {
+            self.disk_changed = true;
+            return Disk::Conflict;
+        }
+        if external
+            && let (Some(p), Some(q)) = (&self.project, &mut next.project)
+            && p.active < q.graphs.len()
+        {
+            q.active = p.active;
+            next.source = q.graphs[q.active].source.clone();
+            next.reparse();
+        }
         if !self.is_edited() {
             log::debug!(
                 "{} changed on disk; took the new text ({} bytes){}",
@@ -881,7 +922,12 @@ impl Document {
     }
 
     fn save_unchecked(&mut self) -> Result<()> {
-        let encoded = match &self.project {
+        let encoded = match &mut self.project {
+            Some(p) if p.folder() => self
+                .path
+                .as_deref()
+                .ok_or_else(|| Error::new("missing manifest"))
+                .and_then(|path| p.save_folder(path)),
             Some(p) => p.encode(),
             None if self.path.as_deref().is_some_and(is_project) => {
                 Err(Error::new("cannot overwrite an unreadable Sirene project"))
@@ -903,6 +949,7 @@ impl Document {
                 self.saved = text;
                 if let Some(p) = &mut self.project {
                     p.saved_graphs.clone_from(&p.graphs);
+                    p.saved_directories.clone_from(&p.directories);
                 }
                 self.read_error = None;
                 self.write_error = None;
@@ -962,7 +1009,11 @@ impl Document {
             let mut next = if is_project(&path) {
                 let mut next = self.clone();
                 next.path = Some(path);
-                next.use_project(canvas.unwrap_or_else(|| self.to_project()));
+                let mut p = canvas.unwrap_or_else(|| self.to_project());
+                if self.path != next.path {
+                    p.pack();
+                }
+                next.use_project(p);
                 next
             } else if is_markdown(&path) {
                 let mut text = String::new();
@@ -1100,7 +1151,9 @@ impl Document {
 
     /// Whether the diagram's nodes take shapes, as a Mermaid flowchart's do (WYSIWY-15).
     pub fn takes_shapes(&self) -> bool {
-        !self.package && Kind::of_lang(&self.source, self.lang()) == Kind::Flowchart
+        self.card().is_none()
+            && !self.package
+            && Kind::of_lang(&self.source, self.lang()) == Kind::Flowchart
     }
 }
 

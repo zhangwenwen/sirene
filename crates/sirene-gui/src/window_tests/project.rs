@@ -623,3 +623,105 @@ fn align_and_space_update_existing_hints_as_single_edits(cx: &mut TestAppContext
     }
     assert_eq!(source(&v, c), raw);
 }
+
+#[test]
+fn folder_round_trip_shared_cards_links_images_and_conflicts() {
+    use crate::{
+        document::Disk,
+        project::{Graph, Link},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut p = Project::decode(include_str!(
+        "../../../../examples/architecture-diff.sirene"
+    ))
+    .unwrap();
+    let note = write(tmp.path(), "overview.md", "# Overview\n- evidence");
+    let pic = tmp.path().join("test.png");
+    image::RgbaImage::new(4, 4).save(&pic).unwrap();
+    p.graphs.push(Graph::import(&note).unwrap());
+    p.graphs.push(Graph::import(&pic).unwrap());
+    p.assign_files(None);
+    let mut second = p.graphs[2].clone();
+    second.id = None;
+    second.position = [15., 68.];
+    second.width = Some(420);
+    p.graphs.push(second);
+    let target = p.graphs[2].id.unwrap();
+    p.graphs[0].links.push(Link {
+        target_node: None,
+        target,
+        node: Some("Q".into()),
+        kind: "annotation".into(),
+    });
+    let root = tmp.path().join("new");
+    let path = p.create_folder(&root).unwrap();
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    assert!(!manifest.contains("Object Query") && !manifest.contains("evidence"));
+    let md = root.join(p.graphs[2].file.as_ref().unwrap());
+    assert_eq!(std::fs::read_dir(root.join("notes")).unwrap().count(), 1);
+    let mut doc = Document::open(&path);
+    assert!(doc.show_block(2));
+    assert!(doc.set_source("shared edit".into()));
+    doc.save().unwrap();
+    assert_eq!(std::fs::read_to_string(&md).unwrap(), "shared edit");
+    assert!(doc.show_block(4));
+    assert_eq!(doc.source, "shared edit");
+    std::fs::write(&md, "external change").unwrap();
+    assert!(matches!(doc.poll(), Disk::Reloaded));
+    assert_eq!(doc.source, "external change");
+    doc.set_source("local".into());
+    std::fs::write(&md, "new external version").unwrap();
+    assert!(matches!(doc.poll(), Disk::Conflict));
+    assert!(doc.save().is_err());
+    assert_eq!(
+        std::fs::read_to_string(&md).unwrap(),
+        "new external version"
+    );
+    let packed = tmp.path().join("packed.sirene");
+    doc.save_as(packed.clone()).unwrap();
+    std::fs::rename(root, tmp.path().join("moved")).unwrap();
+    let packed = Document::open(&packed).project.unwrap();
+    assert!(!packed.folder());
+    assert_eq!(packed.graphs[2].source, "local");
+    assert_eq!(packed.graphs[4].width, Some(420));
+    assert_eq!(packed.graphs[0].links, p.graphs[0].links);
+    assert!(packed.graphs[3].thumbnail().is_some());
+}
+
+#[test]
+fn folder_rejects_unsafe_or_missing_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    for file in [
+        "../other.md",
+        "notes/../other.md",
+        "notes/missing.md",
+        "/etc/test.md",
+    ] {
+        let path = write(
+            tmp.path(),
+            "bad.sirene",
+            &format!(
+                r#"{{"version":2,"graphs":[{{"name":"a","file":"{file}","language":"markdown","position":[0,0]}}]}}"#
+            ),
+        );
+        let mut doc = Document::open(&path);
+        assert!(doc.read_error.is_some());
+        assert!(doc.save().is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_directory_rejects_symlink_on_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let path = crate::workspace::create(root.clone(), true).unwrap();
+    let mut doc = Document::open(&path);
+    let p = doc.project.as_mut().unwrap();
+    p.directories.insert("group".into());
+    p.directories.insert("group/inner".into());
+    p.graphs[0].file = Some("diagrams/group/inner/model.mmd".into());
+    std::os::unix::fs::symlink(tmp.path(), root.join("diagrams/group")).unwrap();
+    assert!(doc.save().is_err());
+    assert!(!tmp.path().join("inner").exists());
+}

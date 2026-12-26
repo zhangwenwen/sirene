@@ -31,6 +31,7 @@ mod settings;
 mod shape_bar;
 mod styles;
 mod viewer;
+mod workspace;
 
 use std::path::{Path, PathBuf};
 

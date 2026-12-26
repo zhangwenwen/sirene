@@ -13,6 +13,8 @@ categories = ["gui", "visualization"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 futures = "0.3"
