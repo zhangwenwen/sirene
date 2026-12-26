@@ -44,17 +44,25 @@ fn click(cx: &mut VisualTestContext, at: Point<Pixels>, modifiers: Modifiers) {
 }
 
 pub(super) fn double_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    double_click_with(cx, at, Modifiers::none());
+}
+
+pub(super) fn double_click_with(
+    cx: &mut VisualTestContext,
+    at: Point<Pixels>,
+    modifiers: Modifiers,
+) {
     for count in [1, 2] {
         cx.simulate_event(MouseDownEvent {
             position: at,
-            modifiers: Modifiers::none(),
+            modifiers,
             button: MouseButton::Left,
             click_count: count,
             first_mouse: false,
         });
         cx.simulate_event(MouseUpEvent {
             position: at,
-            modifiers: Modifiers::none(),
+            modifiers,
             button: MouseButton::Left,
             click_count: count,
         });

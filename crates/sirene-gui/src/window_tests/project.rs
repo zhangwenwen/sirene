@@ -568,7 +568,14 @@ fn semantic_zoom_and_focus_restore_the_full_graph(cx: &mut TestAppContext) {
             v.placement(w).map(center)
         })
     });
-    super::drawing::double_click(c, title);
+    super::drawing::double_click_with(
+        c,
+        title,
+        Modifiers {
+            platform: true,
+            ..Modifiers::none()
+        },
+    );
     v.read_with(c, |v, _| {
         assert!(v.focused_group());
         assert!(v.board.tiles[0].scene.bounds(Owner::Node(0)).is_some());
@@ -1013,6 +1020,47 @@ fn backspace_requires_header_selection_and_restores_links(cx: &mut TestAppContex
     c.dispatch_action(crate::Redo);
     c.run_until_parked();
     assert_eq!(graphs(c), remaining);
+}
+
+#[gpui::test]
+fn double_click_tile_edits_only_its_title(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "titles.sirene",
+        r#"{"version":1,"graphs":[
+        {"name":"Model","language":"mermaid","source":"flowchart LR\nA --> B\n","position":[0,0]},
+        {"name":"Note","language":"markdown","source":"Hello","position":[490,0]}
+    ]}"#,
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    for (index, original) in [(0, "Model"), (1, "Note")] {
+        let title = v.read_with(c, |v, _| {
+            let camera = Board::camera(v.frame(), v.zoom, v.pan);
+            camera.map(v.board.tiles[index].origin) + point(px(32.), px(-15.)) * v.zoom
+        });
+        let name = |c: &mut gpui::VisualTestContext| {
+            v.read_with(c, |v, _| {
+                v.doc.project.as_ref().unwrap().graphs[index].name.clone()
+            })
+        };
+        super::drawing::double_click(c, title);
+        assert!(v.read_with(c, |v, _| v.label.is_some()));
+        let before = source(&v, c);
+        c.simulate_input("取消");
+        c.simulate_keystrokes("escape");
+        c.run_until_parked();
+        assert_eq!(name(c), original);
+        super::drawing::double_click(c, title);
+        c.simulate_input("新标题");
+        c.simulate_keystrokes("enter");
+        c.run_until_parked();
+        assert_eq!(name(c), "新标题");
+        assert_eq!(source(&v, c), before);
+        c.dispatch_action(crate::Undo);
+        c.run_until_parked();
+        assert_eq!(name(c), original);
+    }
 }
 
 #[gpui::test]

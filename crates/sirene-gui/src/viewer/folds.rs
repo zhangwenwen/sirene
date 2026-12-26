@@ -141,8 +141,11 @@ impl Viewer {
         {
             if control.closed {
                 self.toggle_fold(&id, true, window, cx);
-            } else {
+            } else if e.modifiers.platform || e.modifiers.control || self.doc.read_only().is_some()
+            {
                 self.focus_group(id, window, cx);
+            } else if let Some(&(center, _, _)) = control.titles.first() {
+                self.edit_group_title(id, center, window, cx);
             }
             return true;
         }

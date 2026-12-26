@@ -637,7 +637,9 @@ Tests: `crates/sirene-gui/src/window_tests/drawing.rs`, `crates/sirene-gui/src/w
 
 The active Mermaid flowchart shows an editor-only minus or plus control at the
 upper right of each visible group. Click it to toggle. Double-click a folded body to expand it
-or an expanded title to focus its contents. Double-clicking ordinary empty space still adds a
+or an expanded title to edit it in place. Enter commits a nonempty title
+without changing the group ID. Escape and blur cancel. Cmd/Ctrl-double-click
+the expanded title to focus its contents. Double-clicking ordinary empty space still adds a
 node. Preserve the control's screen position through relayout. Editor controls
 are excluded from exports. Project folds share the Outline setting. Other
 documents keep per-block folds in the window only.

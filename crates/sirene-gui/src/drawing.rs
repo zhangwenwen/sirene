@@ -29,6 +29,7 @@ pub enum Item {
 }
 
 pub(crate) enum Change {
+    Title(usize, String, String),
     Removed(
         usize,
         Box<crate::project::Graph>,
@@ -84,9 +85,16 @@ pub(crate) enum Link {
     To(String),
 }
 
+#[derive(Clone)]
+enum FieldTarget {
+    Item(Item),
+    Tile(usize),
+    Group(String, Pt),
+}
+
 /// The text field over an item whose label is being edited.
 pub struct LabelEdit {
-    pub item: Item,
+    target: FieldTarget,
     pub input: Entity<InputState>,
     /// The field adds a member to class `item` instead of renaming it (WYSIWY-23).
     pub member: bool,
@@ -272,11 +280,13 @@ impl Viewer {
                 Item::Edge(e) => *e < edges,
             });
         }
-        if self
-            .label
-            .as_ref()
-            .is_some_and(|l| self.owner(&l.item).is_none())
-        {
+        if self.label.as_ref().is_some_and(|l| match &l.target {
+            FieldTarget::Item(item) => self.owner(item).is_none(),
+            FieldTarget::Group(id, _) => self.doc.chart.subgraph(id).is_none(),
+            FieldTarget::Tile(index) => {
+                self.doc.project.as_ref().is_none_or(|p| p.active != *index)
+            }
+        }) {
             self.label = None;
         }
     }
@@ -335,6 +345,24 @@ impl Viewer {
             return;
         };
         match &change {
+            Change::Title(index, before, after) => {
+                let Some(p) = &mut self.doc.project else {
+                    return;
+                };
+                let (from, to) = if redo {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                if p.active != *index || p.graphs[p.active].name != *from {
+                    self.future.clear();
+                    return;
+                }
+                p.graphs[p.active].name.clone_from(to);
+                self.board.dirty = true;
+                window.set_window_title(&self.doc.title());
+                cx.notify();
+            }
             Change::Removed(index, graph, wiring) => {
                 let Some(p) = &mut self.doc.project else {
                     return;
@@ -465,9 +493,14 @@ impl Viewer {
                 return;
             };
             self.show_block(i, window, cx);
-            if header && e.click_count >= 2 && self.doc.project.is_some() {
-                self.leave_canvas(window, cx);
-                self.rename_diagram(window, cx);
+            if header
+                && e.click_count >= 2
+                && let Some(project) = &self.doc.project
+            {
+                let name = project.graphs[i].name.clone();
+                self.drag = None;
+                self.select(Vec::new(), cx);
+                self.start_field(FieldTarget::Tile(i), &name, false, window, cx);
                 return;
             }
             if header {
@@ -1420,6 +1453,33 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_field(FieldTarget::Item(item), text, member, window, cx);
+    }
+
+    pub(crate) fn edit_group_title(
+        &mut self,
+        id: String,
+        center: Pt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group) = self.doc.chart.subgraph(&id) else {
+            return;
+        };
+        let title = group.title.text.clone();
+        self.drag = None;
+        self.select(Vec::new(), cx);
+        self.start_field(FieldTarget::Group(id, center), &title, false, window, cx);
+    }
+
+    fn start_field(
+        &mut self,
+        target: FieldTarget,
+        text: &str,
+        member: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.replace('\n', "<br>");
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
         // The field takes focus after the event that opened it, which may focus the drawing.
@@ -1442,7 +1502,7 @@ impl Viewer {
             }
         });
         self.label = Some(LabelEdit {
-            item,
+            target,
             input,
             member,
             _subscription: subscription,
@@ -1455,29 +1515,58 @@ impl Viewer {
         let Some(label) = self.label.take() else {
             return;
         };
-        let text = label.input.read(cx).value().replace("<br>", "\n");
-        let src = &self.doc.source;
-        if label.member {
-            if let Item::Node(id) = &label.item
-                && let Some(edit) = sirene_core::class::edit::add_member(src, id, &text)
-            {
-                self.record(edit, window, cx);
+        let value = label.input.read(cx).value();
+        match label.target {
+            FieldTarget::Tile(index) => {
+                let title = value.trim();
+                if let Some(p) = &mut self.doc.project
+                    && p.active == index
+                    && !title.is_empty()
+                    && p.graphs[index].name != title
+                {
+                    let old = std::mem::replace(&mut p.graphs[index].name, title.to_owned());
+                    self.history
+                        .push(Change::Title(index, old, title.to_owned()));
+                    self.future.clear();
+                    self.board.dirty = true;
+                    window.set_window_title(&self.doc.title());
+                }
             }
-        } else if self.doc.scene_edits() {
-            if let Some(edit) = self.sequence_rename(&label.item, &text) {
-                self.record(edit, window, cx);
+            FieldTarget::Group(id, _) => {
+                if let Some(edit) = edit::set_subgraph_title(
+                    &self.doc.source,
+                    &id,
+                    &value.trim().replace("<br>", "\n"),
+                ) {
+                    self.apply(edit, window, cx);
+                }
             }
-        } else if let Some(g) = self.doc.graph() {
-            if let Some(edit) = self.graph_rename(g, &label.item, &text) {
-                self.record(edit, window, cx);
-            }
-        } else {
-            let edit = match &label.item {
-                Item::Node(id) => edit::set_node_label(src, id, &text),
-                Item::Edge(i) => edit::set_edge_label(src, *i, &text),
-            };
-            if let Some(edit) = edit {
-                self.apply(edit, window, cx);
+            FieldTarget::Item(item) => {
+                let text = value.replace("<br>", "\n");
+                let src = &self.doc.source;
+                if label.member {
+                    if let Item::Node(id) = &item
+                        && let Some(edit) = sirene_core::class::edit::add_member(src, id, &text)
+                    {
+                        self.record(edit, window, cx);
+                    }
+                } else if self.doc.scene_edits() {
+                    if let Some(edit) = self.sequence_rename(&item, &text) {
+                        self.record(edit, window, cx);
+                    }
+                } else if let Some(g) = self.doc.graph() {
+                    if let Some(edit) = self.graph_rename(g, &item, &text) {
+                        self.record(edit, window, cx);
+                    }
+                } else {
+                    let edit = match &item {
+                        Item::Node(id) => edit::set_node_label(src, id, &text),
+                        Item::Edge(i) => edit::set_edge_label(src, *i, &text),
+                    };
+                    if let Some(edit) = edit {
+                        self.apply(edit, window, cx);
+                    }
+                }
             }
         }
         window.focus(&self.drawing_focus, cx);
@@ -1499,15 +1588,41 @@ impl Viewer {
         min: Pixels,
     ) -> Option<(Entity<InputState>, Point<Pixels>, Pixels)> {
         let label = self.label.as_ref()?;
-        let (input, item) = (label.input.clone(), label.item.clone());
-        let (lo, hi) = self.item_bounds(&item, window)?;
+        let input = label.input.clone();
         let origin = self.viewport.get().origin;
-        let width = (hi.x - lo.x).max(min);
-        let mid = point((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
-        Some((
-            input,
-            point(mid.x - width / 2.0, mid.y - px(16.0)) - origin,
-            width,
-        ))
+        let (left, cy, width) = match label.target.clone() {
+            FieldTarget::Item(item) => {
+                let (lo, hi) = self.item_bounds(&item, window)?;
+                let width = (hi.x - lo.x).max(min);
+                let mid = point((lo.x + hi.x) / 2., (lo.y + hi.y) / 2.);
+                return Some((
+                    input,
+                    point(mid.x - width / 2., mid.y - px(16.)) - origin,
+                    width,
+                ));
+            }
+            FieldTarget::Tile(i) => {
+                let at = self.placement(window);
+                let tile = self.board.tiles.get(i)?;
+                (
+                    at.origin.x,
+                    at.origin.y - px(crate::board::HEADER * at.zoom / 2.),
+                    px(tile.width() * at.zoom),
+                )
+            }
+            FieldTarget::Group(_, center) => {
+                let mid = self.placement(window).map(center);
+                (mid.x - min / 2., mid.y, min)
+            }
+        };
+        let view = self.frame();
+        let width = width.max(min).min(px(420.)).min(view.size.width);
+        let x = left
+            .min(view.origin.x + view.size.width - width)
+            .max(view.origin.x);
+        let y = (cy - px(16.))
+            .min(view.origin.y + view.size.height - px(32.))
+            .max(view.origin.y);
+        Some((input, point(x, y) - origin, width))
     }
 }

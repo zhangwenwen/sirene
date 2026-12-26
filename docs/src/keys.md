@@ -67,7 +67,8 @@ Select All act on that text instead.
 | click | Select a node or edge, or clear the selection on empty space |
 | shift-drag from empty space | Add enclosed flowchart nodes to selection |
 | alt-drag a node | Move selected nodes with alignment guides |
-| double-click an expanded subgraph title | Focus the group, Escape returns |
+| double-click a project title bar or an expanded Mermaid subgraph title | Rename in place. Enter saves, Escape cancels |
+| Cmd/Ctrl + double-click an expanded subgraph title | Focus the group, Escape returns |
 | shift-click | Add to or remove from the selection |
 | double-click | Edit a label; on empty space, add a node |
 | right-click | The menu for the item under the pointer or the selection |

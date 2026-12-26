@@ -357,8 +357,12 @@ fn double_click_group_title_and_folded_body(cx: &mut TestAppContext) {
         })
     });
     double_click(cx, title);
-    assert!(viewer.read_with(cx, |v, _| v.focused_group()));
-    cx.simulate_keystrokes("escape");
+    assert!(viewer.read_with(cx, |v, _| v.label.is_some()));
+    cx.simulate_input("新分组");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(source(&viewer, cx), SUB.replace("[S]", "[新分组]"));
+    cx.dispatch_action(crate::Undo);
     cx.run_until_parked();
     assert!(!viewer.read_with(cx, |v, _| v.focused_group()));
     let fold = cx.update(|w, cx| viewer.update(cx, |v, _| v.fold_center("s", w).unwrap()));

@@ -116,7 +116,12 @@ If the window was already full screen, it stays full screen when you return.
 Click **Canvas** at the lower left of the drawing. Try the two diagrams
 in `examples/architecture-diff.sirene`.
 
-- Double-click an expanded subgraph title to work inside it. Repeat on a
+- Double-click a project diagram or card title bar, or the title of an
+  expanded Mermaid subgraph, to edit the title in place. Enter saves the
+  new title. Escape or clicking elsewhere cancels. Renaming a project
+  object leaves the linked filename and document contents unchanged.
+- Cmd-double-click (Ctrl-double-click on other platforms) an expanded
+  subgraph title to work inside it. Repeat on a
   nested title to go deeper. Click a breadcrumb, **All**, or press Escape
   to go back. **Select All** in focus mode selects only visible items.
 - Shift-drag from empty space to add fully enclosed nodes to the selection.
