@@ -53,7 +53,7 @@ ems a character of text) lies wholly outside the drawing area is skipped.
 | ActualSize | secondary-0 | 100%, no pan |
 | FitWindow | secondary-9 | zoom so the drawing fits, no pan |
 | Reload | secondary-r | re-read the file, asking first when there are unsaved edits; nothing for Untitled (WYSIWY-5) |
-| New | secondary-n | open a new document (WYSIWY-7) |
+| New | secondary-n | add a flowchart to the project or open a standalone document (WYSIWY-7) |
 | New Directory | menu | add a directory in the current project |
 | New Workspace | secondary-alt-shift-n | create a new folder with a project.sirene manifest and separate content files |
 | New Project | secondary-alt-n | create a standalone file, appending .sirene if absent |
@@ -320,7 +320,10 @@ actions. Each starts from the standard starter diagram. Save Project As
 and Save as Folder Project continue to convert the current document.
 Cancel leaves the window unchanged. Creation never overwrites a file or
 reuses an existing directory. On success open the new project, reusing
-only a welcome or unedited Untitled window, and add its manifest or file to Recents.
+the current project, welcome or unedited Untitled window, and add its manifest
+or file to Recents. For an edited project, request confirmation after the path
+is chosen and before creating anything. A cancelled or failed save leaves the
+current project open. New Diagram also reuses the welcome window.
 
 ### Explorer directories
 

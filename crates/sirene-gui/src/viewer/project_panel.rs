@@ -704,7 +704,7 @@ impl Viewer {
                         Glyph::Plus,
                         false,
                         cx,
-                        |v, w, cx| v.add_diagram(false, w, cx),
+                        Viewer::new_flowchart,
                     ))
                     .child(tool(
                         "duplicate-diagram",
@@ -712,7 +712,7 @@ impl Viewer {
                         Glyph::Copy,
                         false,
                         cx,
-                        |v, w, cx| v.add_diagram(true, w, cx),
+                        Viewer::duplicate_diagram,
                     ))
                     .child(tool(
                         "rename-diagram",

@@ -53,13 +53,8 @@ pub(in crate::viewer) fn explorer_menu(
                     .icon(Glyph::Maximize),
                 )
                 .item(item("Rename…", Viewer::rename_diagram).icon(Icon::default().data(RENAME)))
-                .item(
-                    item("Duplicate Diagram", |v, w, cx| v.add_diagram(true, w, cx))
-                        .icon(Glyph::Copy),
-                )
-                .item(
-                    item("New Flowchart", |v, w, cx| v.add_diagram(false, w, cx)).icon(Glyph::Plus),
-                );
+                .item(item("Duplicate Diagram", Viewer::duplicate_diagram).icon(Glyph::Copy))
+                .item(item("New Flowchart", Viewer::new_flowchart).icon(Glyph::Plus));
             if !g.card()
                 && sirene_core::diagram::Kind::of_lang(&g.source, Some(g.lang()))
                     == sirene_core::diagram::Kind::Flowchart
@@ -146,73 +141,71 @@ pub(in crate::viewer) fn explorer_menu(
                     .disabled(project.graphs.len() < 2),
             )
         } else {
-            menu.item(
-                item("New Flowchart", |v, w, cx| v.add_diagram(false, w, cx)).icon(Glyph::Plus),
-            )
-            .item(
-                item("Open File…", |_, w, cx| {
-                    w.dispatch_action(Box::new(Open), cx)
-                })
-                .icon(Glyph::FolderOpen),
-            )
-            .item(item("New Directory…", Viewer::new_directory))
-            .item(
-                item("Move active file to root", |v, w, cx| {
-                    v.move_active_to("", w, cx)
-                })
-                .disabled(project.graphs[project.active].directory().is_empty()),
-            )
-            .separator()
-            .item(item("New Workspace…", |_, w, cx| {
-                w.dispatch_action(Box::new(crate::NewWorkspace), cx)
-            }))
-            .item(item("New Project…", |_, w, cx| {
-                w.dispatch_action(Box::new(crate::NewProject), cx)
-            }))
-            .separator()
-            .item(item("New Markdown card", Viewer::new_note))
-            .item(item("Import files…", Viewer::import_objects))
-            .item(item("Save as Folder Project…", Viewer::folder_copy))
-            .item(item("Save Project", |v, w, cx| v.save(w, cx).detach()))
-            .item(item(
-                if project.folder() {
-                    "Pack as single file…"
-                } else {
-                    "Save Project As…"
-                },
-                |v, w, cx| v.save_dialog(true, w, cx).detach(),
-            ))
-            .separator()
-            .item(
-                item(
-                    if v.explorer.filter.is_some() {
-                        "Clear Filter"
-                    } else {
-                        "Filter Diagrams"
-                    },
-                    Viewer::toggle_filter,
+            menu.item(item("New Flowchart", Viewer::new_flowchart).icon(Glyph::Plus))
+                .item(
+                    item("Open File…", |_, w, cx| {
+                        w.dispatch_action(Box::new(Open), cx)
+                    })
+                    .icon(Glyph::FolderOpen),
                 )
-                .icon(Glyph::Search),
-            )
-            .item(
-                item("Arrange All Diagrams", Viewer::arrange_board)
-                    .icon(Glyph::LayoutDashboard)
-                    .disabled(project.graphs.len() < 2),
-            )
-            .item(
-                item("Fit All Diagrams", |v, w, cx| {
-                    v.fit_window(&FitWindow, w, cx)
-                })
-                .icon(Glyph::Maximize),
-            )
-            .item(item(
-                if v.explorer.collapsed {
-                    "Expand Project"
-                } else {
-                    "Collapse Project"
-                },
-                |v, _, _| v.explorer.collapsed = !v.explorer.collapsed,
-            ))
+                .item(item("New Directory…", Viewer::new_directory))
+                .item(
+                    item("Move active file to root", |v, w, cx| {
+                        v.move_active_to("", w, cx)
+                    })
+                    .disabled(project.graphs[project.active].directory().is_empty()),
+                )
+                .separator()
+                .item(item("New Workspace…", |_, w, cx| {
+                    w.dispatch_action(Box::new(crate::NewWorkspace), cx)
+                }))
+                .item(item("New Project…", |_, w, cx| {
+                    w.dispatch_action(Box::new(crate::NewProject), cx)
+                }))
+                .separator()
+                .item(item("New Markdown card", Viewer::new_note))
+                .item(item("Import files…", Viewer::import_objects))
+                .item(item("Save as Folder Project…", Viewer::folder_copy))
+                .item(item("Save Project", |v, w, cx| v.save(w, cx).detach()))
+                .item(item(
+                    if project.folder() {
+                        "Pack as single file…"
+                    } else {
+                        "Save Project As…"
+                    },
+                    |v, w, cx| v.save_dialog(true, w, cx).detach(),
+                ))
+                .separator()
+                .item(
+                    item(
+                        if v.explorer.filter.is_some() {
+                            "Clear Filter"
+                        } else {
+                            "Filter Diagrams"
+                        },
+                        Viewer::toggle_filter,
+                    )
+                    .icon(Glyph::Search),
+                )
+                .item(
+                    item("Arrange All Diagrams", Viewer::arrange_board)
+                        .icon(Glyph::LayoutDashboard)
+                        .disabled(project.graphs.len() < 2),
+                )
+                .item(
+                    item("Fit All Diagrams", |v, w, cx| {
+                        v.fit_window(&FitWindow, w, cx)
+                    })
+                    .icon(Glyph::Maximize),
+                )
+                .item(item(
+                    if v.explorer.collapsed {
+                        "Expand Project"
+                    } else {
+                        "Collapse Project"
+                    },
+                    |v, _, _| v.explorer.collapsed = !v.explorer.collapsed,
+                ))
         }
     }
 }

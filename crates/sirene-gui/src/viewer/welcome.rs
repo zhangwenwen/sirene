@@ -141,6 +141,9 @@ impl Viewer {
         div()
             .debug_selector(|| "welcome".into())
             .track_focus(&self.focus)
+            .on_action(cx.listener(|v, a: &crate::NewDiagram, w, cx| {
+                v.set_document(Document::starting(a.source), w, cx)
+            }))
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::close))
             .on_action(cx.listener(Self::about))

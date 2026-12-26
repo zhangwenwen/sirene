@@ -8,7 +8,7 @@ Select All act on that text instead.
 
 | Keys | Action |
 |---|---|
-| secondary-n | New document |
+| secondary-n | Add a flowchart to the project, or create a standalone document outside a project |
 | secondary-alt-n | New Project (single .sirene file) |
 | secondary-alt-shift-n | New Workspace (folder) |
 | secondary-o | Open |

@@ -7,16 +7,21 @@ opens these docs or the issue tracker, and sirene > About sirene shows the versi
 
 ## Starting Sirene
 
-Choose **File → New Diagram** to open an example in its own window. Common Mermaid
-diagrams are listed first. **More Mermaid** and **PlantUML** offer additional examples,
-and **Graphviz DOT** opens a directed graph. Save As suggests the extension for the
-diagram language (`.mmd`, `.puml`, or `.dot`). The current project stays open.
+In an open project or workspace, **File > New** (secondary-n) adds a flowchart
+to the current canvas. **File > New Diagram** adds a template from Mermaid,
+PlantUML or Graphviz DOT. Type a title and press Enter. In full-screen mode,
+the new diagram receives focus and the canvas stays full-screen. New diagrams and
+Markdown cards follow the active item's directory. Right-click a directory
+to choose a different destination. Save the project to persist the new items.
+
+Outside a project, a template opens as a standalone document. Save As
+suggests `.mmd`, `.puml` or `.dot` according to the language.
 
 Launch Sirene without a file to see **Recent Projects**. Click a project
 to resume it. Workspaces named `project.sirene` show their parent folder
 name and path. Choose **New Workspace** for a folder, **New Project** for
 a single file, or **Open** to browse. **File > Open Recent** also lists
-individual diagrams. Use **File > New** (secondary-n) for a scratch diagram.
+individual diagrams. Outside a project, **File > New** creates a scratch diagram.
 Opening a file directly goes straight to the editor.
 
 ## Source and drawing
@@ -201,8 +206,10 @@ Give the folder a new name. Reopen it later with **File > Open** and select
 `project.sirene` inside the folder. Choose **File > New Project** for a
 single self-contained `.sirene` file.
 
-Both commands start with one editable Mermaid flowchart. The welcome window or an
-untouched Untitled window is reused. Other documents stay open in their own windows.
+Both commands start with one editable Mermaid flowchart. When a project
+is open, Sirene switches projects in the same window. If you have unsaved edits,
+choose Save, Don't Save or Cancel before the new project is created. Sirene also
+reuses the welcome screen and untouched Untitled windows. Standalone files stay open.
 To bring the current diagrams into a project, use **Save Project As** or
 **Save as Folder Project** instead.
 

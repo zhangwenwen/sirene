@@ -28,6 +28,14 @@ impl Viewer {
         cx.notify();
     }
     pub(super) fn new_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.new_note_in(None, w, cx);
+    }
+    pub(super) fn new_note_in(
+        &mut self,
+        directory: Option<&str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(p) = self.doc.project.as_ref() else {
             self.notice = Some("Save as a project to add Markdown cards".into());
             cx.notify();
@@ -42,13 +50,19 @@ impl Viewer {
         let mut g = Graph::new(0, "", Lang::Mermaid, [0., 0.]);
         g.language = "markdown".into();
         g.name = format!("Note {}", self.board.tiles.len() + 1);
-        self.insert_object(g, w, cx);
+        self.insert_object(g, directory, w, cx);
         if anchor.is_some() {
             self.toggle_relation(from, self.board.active, anchor, w, cx);
         }
         self.edit_card(w, cx);
     }
-    pub(super) fn insert_object(&mut self, mut g: Graph, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn insert_object(
+        &mut self,
+        mut g: Graph,
+        directory: Option<&str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(p) = &mut self.doc.project else {
             return;
         };
@@ -73,22 +87,34 @@ impl Viewer {
             x = self.board.extent().1.x + 40.;
         }
         g.position = [x, y];
-        self.place_object(g, true, w, cx);
+        self.place_object(g, true, directory, w, cx);
     }
     pub(super) fn place_object(
         &mut self,
         mut g: Graph,
         focus: bool,
+        directory: Option<&str>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(p) = &mut self.doc.project else {
             return;
         };
+        let dir = directory
+            .unwrap_or_else(|| p.graphs[p.active].directory())
+            .to_owned();
         g.id = None;
         let i = p.graphs.len();
         p.graphs.push(g);
-        p.assign_ids();
+        if dir.is_empty() {
+            p.assign_ids();
+        } else {
+            p.assign_in(
+                self.doc.path.as_deref().and_then(std::path::Path::parent),
+                Some((i, &dir)),
+            );
+            self.explorer.expand_path(&dir);
+        }
         self.show_block(i, w, cx);
         let scene = self.scene(w);
         self.sync_board(w, scene);
@@ -107,7 +133,7 @@ impl Viewer {
         let mut g = p.graphs[p.active].clone();
         g.links.clear();
         g.name.push_str(" ↗");
-        self.insert_object(g, w, cx);
+        self.insert_object(g, None, w, cx);
     }
     pub(super) fn import_objects(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let mut options = crate::open_options();
@@ -133,7 +159,7 @@ impl Viewer {
                 }
                 for result in results {
                     match result {
-                        Ok(g) => v.insert_object(g, w, cx),
+                        Ok(g) => v.insert_object(g, None, w, cx),
                         Err(e) => v.report_error(e, cx),
                     }
                 }

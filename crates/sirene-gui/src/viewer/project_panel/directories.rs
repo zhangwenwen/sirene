@@ -66,17 +66,10 @@ impl Viewer {
         self.explorer.expand_path(dir);
         self.explorer.filter = None;
         if note {
-            self.new_note(w, cx)
+            self.new_note_in(Some(dir), w, cx)
         } else {
-            self.add_diagram(false, w, cx)
+            self.new_diagram(crate::document::STARTER, Some(dir), w, cx);
         }
-        if let Some(p) = &mut self.doc.project {
-            p.assign_in(
-                self.doc.path.as_deref().and_then(std::path::Path::parent),
-                Some((p.active, dir)),
-            );
-        }
-        cx.notify();
     }
 
     fn remove_empty_directory(&mut self, dir: &str, w: &mut Window, cx: &mut Context<Self>) {

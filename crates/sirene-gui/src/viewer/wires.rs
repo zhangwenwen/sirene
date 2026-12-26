@@ -267,7 +267,7 @@ pub(super) fn menu(
                             g.name = format!("Note {}", p.graphs.len() + 1);
                             g.language = "markdown".into();
                         }
-                        v.place_object(g, false, w, cx);
+                        v.place_object(g, false, None, w, cx);
                         if note {
                             v.edit_card(w, cx);
                         }

@@ -1208,3 +1208,113 @@ fn nested_directory_rejects_symlink_on_save() {
     assert!(doc.save().is_err());
     assert!(!tmp.path().join("inner").exists());
 }
+
+#[gpui::test]
+fn new_and_templates_join_the_current_canvas(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    for folder in [false, true] {
+        let root = tmp
+            .path()
+            .join(if folder { "board" } else { "board.sirene" });
+        let path = crate::workspace::create(root.clone(), folder).unwrap();
+        let mut doc = Document::open(&path);
+        let p = doc.project.as_mut().unwrap();
+        p.directories.insert("论文".into());
+        p.graphs[0].file = None;
+        p.assign_in(None, Some((0, "论文")));
+        doc.set_source("flowchart LR\nOriginal --> Unsaved\n".into());
+        let (v, c) = if folder {
+            open_another(cx, doc)
+        } else {
+            open(cx, doc)
+        };
+        let count = cx.windows().len();
+        if folder {
+            c.dispatch_action(crate::ToggleCanvasFullscreen);
+            c.run_until_parked();
+        }
+        c.simulate_keystrokes(secondary!("n"));
+        c.run_until_parked();
+        assert_eq!(v.read_with(c, |v, _| v.board.tiles.len()), 2);
+        if folder {
+            assert!(c.debug_bounds("exit-canvas").is_some());
+            c.simulate_keystrokes("escape");
+        } else {
+            c.simulate_keystrokes("enter");
+        }
+        c.run_until_parked();
+        for (_, source) in [
+            crate::starters::MERMAID[1],
+            crate::starters::PLANTUML[0],
+            crate::starters::DOT,
+        ] {
+            c.dispatch_action(crate::NewDiagram { source });
+            c.run_until_parked();
+            c.simulate_keystrokes("enter");
+            c.run_until_parked();
+            assert_eq!(v.read_with(c, |v, _| v.doc.source.clone()), source);
+        }
+        c.dispatch_action(crate::NewCard);
+        c.run_until_parked();
+        assert_eq!(cx.windows().len(), count);
+        v.read_with(c, |v, _| {
+            assert_eq!(v.doc.path.as_ref(), Some(&path));
+            assert_eq!(v.board.tiles.len(), 6);
+            assert!(v.doc.is_edited());
+        });
+        c.dispatch_action(Save);
+        c.run_until_parked();
+        let p = Document::open(&path).project.unwrap();
+        assert!(p.graphs[0].source.contains("Unsaved"));
+        assert_eq!(p.graphs[1].source, crate::document::STARTER);
+        assert_eq!(p.graphs.len(), 6);
+        for (g, ext) in p
+            .graphs
+            .iter()
+            .zip(["mmd", "mmd", "mmd", "puml", "dot", "md"])
+        {
+            assert_eq!(g.directory(), "论文");
+            let file = g.file.as_ref().unwrap();
+            assert!(file.ends_with(&format!(".{ext}")));
+            if folder {
+                assert!(root.join(file).is_file());
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn new_project_and_workspace_reuse_the_project_window(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let original = crate::workspace::create(tmp.path().join("original"), false).unwrap();
+    let mut doc = Document::open(&original);
+    doc.set_source("flowchart LR\nA --> Edited\n".into());
+    let (v, c) = open(cx, doc);
+    let dest = tmp.path().join("other.sirene");
+    for answer in ["Cancel", "Save"] {
+        c.dispatch_action(crate::NewProject);
+        c.run_until_parked();
+        let chosen = dest.clone();
+        cx.simulate_new_path_selection(move |_| Some(chosen));
+        c.run_until_parked();
+        cx.simulate_prompt_answer(answer);
+        c.run_until_parked();
+        if answer == "Cancel" {
+            assert!(!dest.exists());
+            assert!(source(&v, c).contains("Edited"));
+        }
+    }
+    assert!(Document::open(&original).source.contains("Edited"));
+    assert_eq!(v.read_with(c, |v, _| v.doc.path.clone()), Some(dest));
+    c.dispatch_action(crate::NewWorkspace);
+    c.run_until_parked();
+    let folder = tmp.path().join("folder");
+    let chosen = folder.clone();
+    cx.simulate_new_path_selection(move |_| Some(chosen));
+    c.run_until_parked();
+    assert_eq!(
+        v.read_with(c, |v, _| v.doc.path.clone()),
+        Some(folder.join("project.sirene"))
+    );
+    assert_eq!(cx.windows().len(), 1);
+}

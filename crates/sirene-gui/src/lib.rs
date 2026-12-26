@@ -345,7 +345,7 @@ pub(crate) struct OpenRecent {
     pub path: PathBuf,
 }
 
-/// Open a window with a new document that starts as `source`, from File > New Diagram.
+/// Create a diagram from `source`, from File > New Diagram.
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
 #[action(namespace = sirene, no_json)]
 pub(crate) struct NewDiagram {
@@ -754,15 +754,22 @@ fn open_or_report(doc: impl Into<Option<Document>>, cx: &mut App) {
     }
 }
 
-/// Start independently of the visible document, even when all windows are closed.
-fn prompt_create(folder: bool, cx: &mut App) {
-    let owner = cx.active_window();
+fn choose_project_location(
+    folder: bool,
+    cx: &mut App,
+) -> futures::channel::oneshot::Receiver<anyhow::Result<Option<PathBuf>>> {
     let name = if folder {
         "Workspace"
     } else {
         "Project.sirene"
     };
-    let chosen = cx.prompt_for_new_path(&dialog_dir(None), Some(name));
+    cx.prompt_for_new_path(&dialog_dir(None), Some(name))
+}
+
+/// Start independently of the visible document, even when all windows are closed.
+fn prompt_create(folder: bool, cx: &mut App) {
+    let owner = cx.active_window();
+    let chosen = choose_project_location(folder, cx);
     cx.spawn(async move |cx| {
         let result = dialog_result(chosen.await, "choose project location").and_then(|choice| {
             choice

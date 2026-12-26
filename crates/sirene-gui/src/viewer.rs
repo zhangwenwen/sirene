@@ -503,40 +503,54 @@ impl Viewer {
         cx.notify();
     }
 
-    fn add_diagram(&mut self, duplicate: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = &mut self.doc.project else {
-            return;
-        };
-        let directory = p.graphs[p.active].directory().to_owned();
-        let mut copy = if duplicate {
-            let mut graph = p.graphs[p.active].clone();
-            graph.name.push_str(" copy");
-            graph.file = None;
-            graph.id = None;
-            graph.links.clear();
-            graph
-        } else {
-            crate::project::Graph::new(
-                p.graphs.len(),
-                crate::document::STARTER,
-                sirene_core::diagram::Lang::Mermaid,
-                p.graphs[p.active].position,
-            )
-        };
+    fn new_flowchart(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.new_diagram(crate::document::STARTER, None, w, cx);
+    }
+
+    fn new_diagram(
+        &mut self,
+        source: &str,
+        directory: Option<&str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &self.doc.project else { return };
+        let graph = crate::project::Graph::new(
+            p.graphs.len(),
+            source,
+            sirene_core::diagram::Kind::of(source).lang(),
+            p.graphs[p.active].position,
+        );
+        self.append_diagram(graph, directory, w, cx);
+    }
+
+    fn duplicate_diagram(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.doc.project else { return };
+        let mut graph = p.graphs[p.active].clone();
+        graph.name.push_str(" copy");
+        graph.file = None;
+        graph.id = None;
+        graph.links.clear();
+        self.append_diagram(graph, None, w, cx);
+    }
+
+    fn append_diagram(
+        &mut self,
+        mut copy: crate::project::Graph,
+        directory: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         copy.position[0] = self.board.extent().1.x + 40.;
-        let i = p.graphs.len();
-        p.graphs.push(copy);
-        if duplicate && !directory.is_empty() {
-            p.assign_in(
-                self.doc.path.as_deref().and_then(std::path::Path::parent),
-                Some((i, &directory)),
-            );
+        let fullscreen = self.canvas_session.is_some();
+        self.place_object(copy, fullscreen, directory, window, cx);
+        if fullscreen {
+            // The explorer's inline title field is hidden in canvas mode.
+            window.focus(&self.drawing_focus, cx);
+        } else {
+            self.fit_board(self.frame().size, 1., cx);
+            self.rename_diagram(window, cx);
         }
-        self.show_block(i, window, cx);
-        let scene = self.scene(window);
-        self.sync_board(window, scene);
-        self.fit_board(self.frame().size, 1., cx);
-        self.rename_diagram(window, cx);
     }
 
     /// Shows diagram block `i` of a Markdown file (WYSIWY-20).
@@ -1191,6 +1205,48 @@ impl Viewer {
         self.save_as(window, cx).detach();
     }
 
+    fn create_project_in_place(
+        &mut self,
+        folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.doc.path.clone();
+        let chosen = crate::choose_project_location(folder, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let path = match crate::dialog_result(chosen.await, "choose project location") {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = this.update(cx, |v, cx| v.report_error(e, cx));
+                    return;
+                }
+            };
+            let Ok(Some(confirmed)) = this.update_in(cx, |v, w, cx| {
+                (v.doc.path == current && v.doc.project.is_some()).then(|| v.confirm_close(w, cx))
+            }) else {
+                return;
+            };
+            if !confirmed.await {
+                return;
+            }
+            let _ = this.update_in(cx, |v, w, cx| {
+                if v.doc.path != current {
+                    return;
+                }
+                match crate::workspace::create(path, folder) {
+                    Ok(path) => {
+                        crate::note_recent(&path, cx);
+                        v.set_document(Document::open(&path), w, cx);
+                        w.focus(&v.drawing_focus, cx);
+                    }
+                    Err(e) => v.report_error(e, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Asks whether to save unsaved edits (WYSIWY-6). Resolves to whether the window may
     /// close.
     pub fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
@@ -1794,6 +1850,18 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::previous_diagram))
             .on_action(cx.listener(Self::save_action))
             .on_action(cx.listener(Self::save_as_action))
+            .when(self.doc.project.is_some(), |d| {
+                d.on_action(cx.listener(|v, _: &crate::New, w, cx| v.new_flowchart(w, cx)))
+                    .on_action(cx.listener(|v, a: &crate::NewDiagram, w, cx| {
+                        v.new_diagram(a.source, None, w, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &crate::NewProject, w, cx| {
+                        v.create_project_in_place(false, w, cx)
+                    }))
+                    .on_action(cx.listener(|v, _: &crate::NewWorkspace, w, cx| {
+                        v.create_project_in_place(true, w, cx)
+                    }))
+            })
             .on_action(cx.listener(|v, _: &crate::NewDirectory, w, cx| v.new_directory(w, cx)))
             .on_action(cx.listener(|v, _: &crate::SaveFolder, w, cx| v.folder_copy(w, cx)))
             .on_action(cx.listener(|v, _: &crate::NewCard, w, cx| {
