@@ -283,8 +283,10 @@ Click **Layout** in the status bar. On a board with several diagrams it arranges
 all diagrams. On a single Mermaid flowchart with groups it lays out the groups.
 
 - **Arrange All Diagrams** is also available on the Explorer toolbar and by
-  right-clicking the project name. It uses diagram and title sizes to choose
-  how many diagrams to place in each row, then fits the board. It includes
+  right-clicking the project name. It compares horizontal, vertical and multi-row
+  arrangements using the visible canvas size and object dimensions. Project
+  links favor nearby notes and a left-to-right or top-to-bottom reading order.
+  Resize the window and click **Layout** again to adapt the arrangement. It includes
   filtered-out diagrams and preserves each diagram's source and folds.
   Save a project to keep the positions. Markdown and multi-flowchart files
   keep positions only in the current window.
@@ -292,7 +294,7 @@ all diagrams. On a single Mermaid flowchart with groups it lays out the groups.
   **Layout** button under **Outline**. It acts on one flowchart, clearing
   manual node and group offsets. Connected groups use Mermaid's graph layout.
   If all nodes belong to independent outer groups, Sirene packs the groups in
-  rows and records the new offsets in Mermaid comments. Nested groups stay
+  rows or columns and records the new offsets in Mermaid comments. Nested groups stay
   inside their parents. Try it on `examples/attention-groups.mmd`.
 
 Use drawing **Undo** or **Redo** before switching diagrams to restore or

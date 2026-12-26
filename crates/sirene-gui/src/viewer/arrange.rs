@@ -6,47 +6,166 @@ use sirene_core::flowchart::{Flowchart, edit};
 use sirene_core::scene::{Owner, Pt};
 use std::collections::{BTreeMap, HashMap};
 
-/// Test row lengths against the actual viewport, including uneven tile sizes.
-/// Sample large boards to bound work while still considering a single row and column.
-fn pack(sizes: &[Pt], view: gpui::Size<Pixels>) -> Vec<Pt> {
-    if sizes.is_empty() {
-        return Vec::new();
+#[derive(Clone, Copy)]
+struct Connection {
+    from: usize,
+    to: usize,
+    annotation: bool,
+}
+
+// Visit a component starting at its entry point. The second pass handles
+// cycles without requiring the project links to form a DAG.
+fn linked_order(n: usize, links: &[Connection]) -> Vec<usize> {
+    let mut adjacent = vec![Vec::new(); n];
+    let mut incoming = vec![false; n];
+    for &Connection {
+        from,
+        to,
+        annotation,
+    } in links
+    {
+        adjacent[from].push((!annotation, to));
+        adjacent[to].push((true, from));
+        incoming[to] = true;
     }
-    let measure = |row: &[Pt]| {
-        Pt::new(
-            row.iter().map(|s| s.x).sum::<f32>() + GAP * (row.len() - 1) as f32,
-            row.iter().map(|s| s.y).fold(0., f32::max),
-        )
-    };
-    let mut best = (0., 1, 0.);
-    let n = sizes.len();
-    let candidates = (1..=n.min(96)).flat_map(|k| [k, n.div_ceil(k)]);
-    for columns in candidates {
-        let mut width = 0f32;
-        let mut height = -GAP;
-        for row in sizes.chunks(columns) {
-            let dim = measure(row);
-            width = width.max(dim.x);
-            height += dim.y + GAP;
+    for group in &mut adjacent {
+        group.sort_unstable();
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    for root in (0..n)
+        .filter(|&i| !incoming[i] && !adjacent[i].is_empty())
+        .chain(0..n)
+    {
+        if seen[root] {
+            continue;
         }
-        let scale =
-            (f32::from(view.width) / width.max(1.)).min(f32::from(view.height) / height.max(1.));
-        if scale > best.0 {
-            best = (scale, columns, width);
+        let mut cursor = order.len();
+        order.push(root);
+        seen[root] = true;
+        while cursor < order.len() {
+            for &(_, next) in &adjacent[order[cursor]] {
+                if !seen[next] {
+                    seen[next] = true;
+                    order.push(next);
+                }
+            }
+            cursor += 1;
         }
     }
-    let mut result = Vec::with_capacity(n);
+    order
+}
+
+fn transpose(p: Pt, columns: bool) -> Pt {
+    if columns { Pt::new(p.y, p.x) } else { p }
+}
+
+// Lay out in local track coordinates, then transpose for vertical tracks.
+// Positions are indexed by original object, independent of the reading order.
+fn tracks(
+    sizes: &[Pt],
+    order: &[usize],
+    count: usize,
+    columns: bool,
+    snake: bool,
+    positions: &mut [Pt],
+) -> Pt {
+    let size = |i: usize| transpose(sizes[i], columns);
+    let width = |row: &[usize]| row.iter().map(|&i| size(i).x + GAP).sum::<f32>() - GAP;
+    let total = order.chunks(count).map(width).fold(0., f32::max);
     let mut y = 0.;
-    for row in sizes.chunks(best.1) {
-        let dim = measure(row);
-        let mut x = ((best.2 - dim.x) / 2.).round();
-        for s in row {
-            result.push(Pt::new(x, y));
+    for (r, row) in order.chunks(count).enumerate() {
+        let h = row.iter().map(|&i| size(i).y).fold(0., f32::max);
+        let mut x = (total - width(row)) * 0.5;
+        for &i in row {
+            let s = size(i);
+            let left = if snake && r % 2 == 1 {
+                total - x - s.x
+            } else {
+                x
+            };
+            positions[i] = transpose(Pt::new(left, y + (h - s.y) * 0.5), columns);
             x += s.x + GAP;
         }
-        y += dim.y + GAP;
+        y += h + GAP;
     }
-    result
+    transpose(Pt::new(total, y - GAP), columns)
+}
+
+// Normalize center distances by the space needed for the two objects.
+// Adjacent pairs have distance ~1 regardless of their dimensions.
+fn link_cost(sizes: &[Pt], positions: &[Pt], links: &[Connection]) -> f32 {
+    let mut cost = 0.;
+    for &Connection {
+        from,
+        to,
+        annotation,
+    } in links
+    {
+        let (a, b) = (sizes[from], sizes[to]);
+        let (p, q) = (positions[from], positions[to]);
+        let dx = (q.x - p.x + (b.x - a.x) * 0.5) / ((a.x + b.x) * 0.5 + GAP);
+        let dy = (q.y - p.y + (b.y - a.y) * 0.5) / ((a.y + b.y) * 0.5 + GAP);
+        let distance = (dx.abs() + dy.abs() - 1.).max(0.);
+        cost += if annotation {
+            distance * 0.85
+        } else {
+            let backwards = if dx.abs() > dy.abs() {
+                dx < 0.
+            } else {
+                dy < 0.
+            };
+            distance * 0.45 + if backwards { 0.25 } else { 0. }
+        };
+    }
+    cost / links.len().max(1) as f32
+}
+
+fn pack(sizes: &[Pt], view: gpui::Size<Pixels>, links: &[Connection]) -> Vec<Pt> {
+    let n = sizes.len();
+    if n <= 1 {
+        return vec![Pt::default(); n];
+    }
+    let mut orders = vec![(0..n).collect::<Vec<_>>()];
+    if !links.is_empty() {
+        let grouped = linked_order(n, links);
+        if grouped != orders[0] {
+            orders.push(grouped);
+        }
+    }
+    let mut counts: Vec<_> = (1..=n.min(64)).flat_map(|k| [k, n.div_ceil(k)]).collect();
+    counts.sort_unstable();
+    counts.dedup();
+    let mut positions = vec![Pt::default(); n];
+    let mut best = positions.clone();
+    let mut high = -1.;
+    let w = f32::from(view.width).max(1.);
+    let h = f32::from(view.height).max(1.);
+    for order in orders {
+        for &count in &counts {
+            for columns in [false, true] {
+                for snake in [false, true] {
+                    if snake && (links.is_empty() || count == 1 || count == n) {
+                        continue;
+                    }
+                    let extent = tracks(sizes, &order, count, columns, snake, &mut positions);
+                    let fit = (w / extent.x.max(1.)).min(h / extent.y.max(1.));
+                    // Break near ties in favor of the viewport's reading axis.
+                    let bias = if (extent.x >= extent.y) == (w >= h) {
+                        1.04
+                    } else {
+                        1.
+                    };
+                    let score = fit * bias / (1. + link_cost(sizes, &positions, links));
+                    if score > high {
+                        high = score;
+                        best.copy_from_slice(&positions);
+                    }
+                }
+            }
+        }
+    }
+    best
 }
 
 // Never break apart connected groups or detach an ungrouped node from its graph.
@@ -110,7 +229,20 @@ impl Viewer {
             .map(|t| Pt::new(t.width(), t.scene.height + HEADER))
             .collect();
         let view = self.frame().size;
-        let mut positions = pack(&sizes, view);
+        let links: Vec<_> = self
+            .board
+            .tiles
+            .iter()
+            .enumerate()
+            .flat_map(|(from, t)| {
+                t.connections().map(move |(to, annotation)| Connection {
+                    from,
+                    to,
+                    annotation,
+                })
+            })
+            .collect();
+        let mut positions = pack(&sizes, view, &links);
         for point in &mut positions {
             point.y += HEADER;
         }
@@ -177,7 +309,7 @@ impl Viewer {
                 sizes.push(Pt::new((b.x - a.x).ceil(), (b.y - a.y).ceil()));
                 origins.push(a);
             }
-            let packed = pack(&sizes, self.frame().size);
+            let packed = pack(&sizes, self.frame().size, &[]);
             let left = origins.iter().map(|o| o.x).fold(f32::INFINITY, f32::min);
             let top = origins.iter().map(|o| o.y).fold(f32::INFINITY, f32::min);
             for ((i, origin), target) in roots.into_iter().zip(&origins).zip(packed) {
@@ -201,5 +333,68 @@ impl Viewer {
             self.pan = Point::default();
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::size;
+    #[test]
+    fn adapts_to_viewport_and_diagram_shape() {
+        let pair = [Pt::new(200., 180.); 2];
+        let wide = size(px(1200.), px(600.));
+        let tall = size(px(440.), px(900.));
+        let p = pack(&pair, wide, &[]);
+        assert_eq!(p[0].y, p[1].y);
+        let p = pack(&pair, tall, &[]);
+        assert_eq!(p[0].x, p[1].x);
+        let p = pack(&[Pt::new(900., 110.); 2], wide, &[]);
+        assert_eq!(p[0].x, p[1].x);
+    }
+
+    #[test]
+    fn associates_notes_with_their_diagrams_even_for_cycles() {
+        let sizes = [Pt::new(220., 170.); 4];
+        let links = [(0, 3), (1, 2), (3, 0)].map(|(from, to)| Connection {
+            from,
+            to,
+            annotation: true,
+        });
+        let view = size(px(1600.), px(300.));
+        let p = pack(&sizes, view, &links);
+        for l in links {
+            assert_eq!((p[l.from].x - p[l.to].x).abs(), 260.);
+        }
+        assert_eq!(pack(&sizes, view, &links), p);
+    }
+
+    #[test]
+    fn mixed_tiles_keep_clearance() {
+        let sizes = [
+            Pt::new(530., 210.),
+            Pt::new(160., 470.),
+            Pt::new(300., 110.),
+            Pt::new(400., 245.),
+            Pt::new(280., 150.),
+        ];
+        let links = [Connection {
+            from: 4,
+            to: 1,
+            annotation: true,
+        }];
+        for w in [300., 640., 1200., 2000.] {
+            let p = pack(&sizes, size(px(w), px(640.)), &links);
+            for i in 0..p.len() {
+                for j in 0..i {
+                    assert!(
+                        p[i].x + sizes[i].x + GAP <= p[j].x
+                            || p[j].x + sizes[j].x + GAP <= p[i].x
+                            || p[i].y + sizes[i].y + GAP <= p[j].y
+                            || p[j].y + sizes[j].y + GAP <= p[i].y
+                    );
+                }
+            }
+        }
     }
 }

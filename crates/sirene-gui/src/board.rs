@@ -35,6 +35,10 @@ pub(crate) struct Tile {
 }
 
 impl Tile {
+    pub(crate) fn connections(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.links.iter().map(|l| (l.target, l.annotation))
+    }
+
     pub(crate) fn width(&self) -> f32 {
         self.scene.width.max(self.title_width).max(132.)
     }

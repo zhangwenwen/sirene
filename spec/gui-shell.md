@@ -239,9 +239,10 @@ menus act on the clicked node or group. Inline name inputs keep their text menu.
 
 ### One-click layout
 
-Arrange All Diagrams packs the whole board in source order using the sizes of
-the rendered diagrams including title bars. Choose the row length that best
-fits the viewport, center shorter rows, and fit the result. The active diagram,
+Arrange All Diagrams compares rows, columns and layouts grouped by project
+links using rendered sizes including title bars. Balance viewport fit with
+short annotation links and forward reading order. Center shorter tracks.
+Keep file order unchanged and use source order for unrelated objects. The active diagram,
 folds, names and source must not change. Store positions in projects. On other
 boards positions are window-local. Drawing undo/redo restores positions and
 camera together. Fit alone still only changes the camera.
