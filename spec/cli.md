@@ -5,8 +5,8 @@ The `sirene` binary. Tests: `crates/sirene/tests/cli.rs` and the unit tests in
 
 ## CLI-1 No subcommand
 
-`sirene [FILE...]` with no subcommand opens each FILE in an editor window, or one new document
-with a starter flowchart (WYSIWY-7) when no FILE is given (`gui-shell.md`). It exits 0 when the
+`sirene [FILE...]` with no subcommand opens each FILE in an editor window, or the project
+welcome screen when no FILE is given (`gui-shell.md`). It exits 0 when the
 last window closes. A FILE named like a subcommand is given with a path prefix, e.g. `./ascii`.
 A first FILE that does not exist, has no `/`, `\`, or `.`, and is within two edits of a
 subcommand is taken as a mistyped command: `error: no file or command named 'NAME'; did you mean

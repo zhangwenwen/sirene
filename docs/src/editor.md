@@ -5,6 +5,15 @@ Secondary below is Cmd on macOS and Ctrl elsewhere. Every action is also in the 
 bar on macOS, a bar at the top of each window elsewhere. [Keys](keys.md) lists them all. Help
 opens these docs or the issue tracker, and sirene > About sirene shows the version.
 
+## Starting Sirene
+
+Launch Sirene without a file to see **Recent Projects**. Click a project
+to resume it. Workspaces named `project.sirene` show their parent folder
+name and path. Choose **New Workspace** for a folder, **New Project** for
+a single file, or **Open** to browse. **File > Open Recent** also lists
+individual diagrams. Use **File > New** (secondary-n) for a scratch diagram.
+Opening a file directly goes straight to the editor.
+
 ## Source and drawing
 
 - Mermaid, DOT, PlantUML, and TeX source is syntax highlighted, in light or dark colors.
@@ -164,8 +173,8 @@ Give the folder a new name. Reopen it later with **File > Open** and select
 `project.sirene` inside the folder. Choose **File > New Project** for a
 single self-contained `.sirene` file.
 
-Both commands start with one editable Mermaid flowchart. An untouched
-Untitled window is reused. Other documents stay open in their own windows.
+Both commands start with one editable Mermaid flowchart. The welcome window or an
+untouched Untitled window is reused. Other documents stay open in their own windows.
 To bring the current diagrams into a project, use **Save Project As** or
 **Save as Folder Project** instead.
 

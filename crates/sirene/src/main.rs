@@ -26,8 +26,8 @@ use sirene_core::{Error, Result, source};
 
 /// Mermaid, PlantUML, and Graphviz DOT diagram editor and viewer.
 ///
-/// With no command, opens each FILE in an editor window, or a new document with a starter
-/// flowchart.
+/// With no command, opens each FILE in an editor window, or the project welcome screen
+/// when no files are given.
 #[derive(Debug, Parser)]
 #[command(name = "sirene", version, about)]
 struct Cli {

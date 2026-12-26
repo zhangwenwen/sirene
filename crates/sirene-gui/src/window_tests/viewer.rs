@@ -339,3 +339,96 @@ fn canvas_mode_respects_native_fullscreen(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("fullscreen-canvas").is_some());
     assert!(!cx.update(|w, _| w.is_fullscreen()));
 }
+
+fn welcome(
+    cx: &mut TestAppContext,
+) -> (
+    gpui::Entity<crate::viewer::Viewer>,
+    &'static mut VisualTestContext,
+) {
+    let (win, viewer) = cx.update(|cx| {
+        crate::init(cx);
+        crate::open_window(None, cx).unwrap()
+    });
+    let c = VisualTestContext::from_window(win, cx).into_mut();
+    c.update(|w, _| w.activate_window());
+    c.run_until_parked();
+    (viewer, c)
+}
+
+fn click_welcome(c: &mut VisualTestContext, id: &'static str) {
+    let at = c
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("missing {id}"))
+        .center();
+    c.simulate_click(at, Modifiers::none());
+    c.run_until_parked();
+}
+
+#[gpui::test]
+fn welcome_lists_projects_only_and_opens_in_place(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = crate::workspace::create(tmp.path().join("Research"), true).unwrap();
+    let other = write(tmp.path(), "one.mmd", "flowchart LR\nA --> B");
+    let (v, c) = welcome(cx);
+    assert_eq!(c.window_title().as_deref(), Some("Sirene"));
+    assert!(c.debug_bounds("welcome-empty").is_some());
+    cx.update(|cx| {
+        crate::note_recent(&path, cx);
+        crate::note_recent(&other, cx);
+    });
+    c.run_until_parked();
+    assert!(c.debug_bounds("welcome-recent-1").is_none());
+    click_welcome(c, "welcome-recent-0");
+    assert!(c.debug_bounds("welcome").is_none());
+    assert!(c.debug_bounds("project-panel").is_some());
+    assert!(v.read_with(c, |v, _| v.doc.project.as_ref().unwrap().folder()));
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[gpui::test]
+fn welcome_cancel_and_create_project(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (v, c) = welcome(cx);
+    click_welcome(c, "welcome-workspace");
+    cx.simulate_new_path_selection(|_| None);
+    c.run_until_parked();
+    assert!(v.read_with(c, |v, _| v.welcome));
+    click_welcome(c, "welcome-project");
+    let target = tmp.path().join("new.sirene");
+    cx.simulate_new_path_selection(move |_| Some(target));
+    c.run_until_parked();
+    assert_eq!(c.window_title().as_deref(), Some("new.sirene"));
+    assert!(v.read_with(c, |v, _| !v.welcome && v.doc.project.is_some()));
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[gpui::test]
+fn platform_open_replaces_welcome_and_new_still_opens_scratch(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = write(tmp.path(), "a.mmd", "flowchart LR\nA --> B");
+    let (v, c) = welcome(cx);
+    cx.update(|cx| crate::open_paths(&[path], cx));
+    c.run_until_parked();
+    assert_eq!(c.window_title().as_deref(), Some("a.mmd"));
+    assert_eq!(cx.windows().len(), 1);
+    assert!(!v.read_with(c, |v, _| v.welcome));
+    c.dispatch_action(crate::New);
+    c.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+}
+
+#[gpui::test]
+fn missing_recent_keeps_welcome_and_explicit_new_opens_scratch(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (v, c) = welcome(cx);
+    cx.update(|cx| crate::note_recent(&tmp.path().join("missing.sirene"), cx));
+    c.run_until_parked();
+    click_welcome(c, "welcome-recent-0");
+    assert!(v.read_with(c, |v, _| v.welcome && v.status().contains("missing.sirene")));
+    c.dispatch_action(crate::New);
+    c.run_until_parked();
+    assert_eq!(c.window_title().as_deref(), Some("Untitled"));
+    assert_eq!(common::source(&v, c), crate::document::STARTER);
+    assert_eq!(cx.windows().len(), 1);
+}

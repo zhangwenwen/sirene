@@ -639,11 +639,12 @@ pub(crate) fn note_recent(path: &Path, cx: &mut App) {
     refresh_menus(cx);
 }
 
-/// Opens a window showing `doc`, at the last window size.
+/// Open a document or the project welcome screen at the last window size.
 pub(crate) fn open_window(
-    doc: Document,
+    doc: impl Into<Option<Document>>,
     cx: &mut App,
 ) -> anyhow::Result<(AnyWindowHandle, Entity<Viewer>)> {
+    let doc = doc.into();
     let want = settings::get(cx).window.unwrap_or((1200.0, 760.0));
     let (w, h) = settings::fit_window(want, screen(cx));
     let size = size(px(w), px(h));
@@ -651,7 +652,11 @@ pub(crate) fn open_window(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some(doc.title().into()),
+            title: Some(
+                doc.as_ref()
+                    .map_or_else(|| "Sirene".to_owned(), Document::title)
+                    .into(),
+            ),
             ..Default::default()
         }),
         app_id: Some("sirene".into()),
@@ -701,11 +706,14 @@ fn cascade(size: gpui::Size<gpui::Pixels>, cx: &mut App) -> Option<Bounds<gpui::
     fits.then_some(bounds)
 }
 
-fn open_or_report(doc: Document, cx: &mut App) {
-    if let Some(p) = &doc.path {
+fn open_or_report(doc: impl Into<Option<Document>>, cx: &mut App) {
+    let doc = doc.into();
+    if let Some(p) = doc.as_ref().and_then(|d| d.path.as_ref()) {
         note_recent(p, cx);
     }
-    let name = doc.name();
+    let name = doc
+        .as_ref()
+        .map_or_else(|| "Sirene".to_owned(), Document::name);
     match open_window(doc, cx) {
         Ok(_) => log::debug!("opened a window for {name}"),
         Err(e) => report_app_error(
@@ -786,7 +794,27 @@ pub(crate) fn open_options() -> PathPromptOptions {
     }
 }
 
-/// Opens each path in a new window, or brings forward the window already showing it.
+/// Finder may deliver files after launch. Reuse the welcome window for the first path.
+fn use_welcome(path: &Path, cx: &mut App) -> bool {
+    cx.windows().into_iter().any(|handle| {
+        handle
+            .update(cx, |_, window, cx| {
+                let Some(v) = viewer_in(window, cx) else {
+                    return false;
+                };
+                if !v.read(cx).welcome {
+                    return false;
+                }
+                note_recent(path, cx);
+                v.update(cx, |v, cx| v.set_document(Document::open(path), window, cx));
+                window.activate_window();
+                true
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Use the welcome screen or a new window unless the file is already open.
 pub(crate) fn open_paths(paths: &[PathBuf], cx: &mut App) {
     for p in paths {
         if focus_existing(p, cx) {
@@ -794,7 +822,7 @@ pub(crate) fn open_paths(paths: &[PathBuf], cx: &mut App) {
                 "{} is already open; brought its window forward",
                 p.display()
             );
-        } else {
+        } else if !use_welcome(p, cx) {
             open_or_report(Document::open(p), cx);
         }
     }
@@ -929,7 +957,7 @@ fn bytes_path(bytes: Vec<u8>) -> Option<PathBuf> {
     String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
-/// Runs the app, opening a window per path, or a new document when there are none
+/// Runs the app, opening a window per path, or the welcome screen when there are none
 /// (GUISHE-1). Files the platform asks to open, e.g. from Finder, open in new windows.
 pub fn run(paths: Vec<PathBuf>) {
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
@@ -947,7 +975,7 @@ pub fn run(paths: Vec<PathBuf>) {
         init(cx);
         log::debug!("app started; opening {paths:?}");
         if paths.is_empty() {
-            open_or_report(Document::untitled(), cx);
+            open_or_report(None, cx);
         } else {
             open_paths(&paths, cx);
         }

@@ -57,7 +57,7 @@ first Cancel.
 
 ## WYSIWY-7 New documents
 
-New (secondary-n), and launching with no files, open a window with an Untitled document whose
+New (secondary-n) opens an Untitled document whose
 text is a starter flowchart: `flowchart TD` and one `A --> B` edge. Open (GUISHE-5) shows its
 first file in such a window while it is not edited.
 

@@ -7,6 +7,7 @@ pub(crate) mod guides;
 mod inspection;
 mod project_panel;
 mod tools;
+mod welcome;
 pub(crate) mod wires;
 
 use std::cell::Cell;
@@ -60,6 +61,7 @@ struct CanvasSession {
 }
 
 pub struct Viewer {
+    pub(crate) welcome: bool,
     canvas_session: Option<CanvasSession>,
     tools: tools::Tools,
     pub(crate) wire: Option<(usize, usize)>,
@@ -170,7 +172,9 @@ fn effective_dark(window: &Window, cx: &App) -> bool {
 }
 
 impl Viewer {
-    pub fn new(doc: Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(doc: Option<Document>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let welcome = doc.is_none();
+        let doc = doc.unwrap_or_else(|| Document::from_source(None, String::new()));
         let text = doc.editor_text().to_owned();
         let highlighter = crate::highlight::factory(doc.lang());
         let lang = doc.lang();
@@ -225,7 +229,9 @@ impl Viewer {
             this.update(cx, |v, cx| v.should_close(window, cx))
                 .unwrap_or(true)
         });
-        source.update(cx, |s, cx| s.focus(window, cx));
+        if !welcome {
+            source.update(cx, |s, cx| s.focus(window, cx));
+        }
         let dark = effective_dark(window, cx);
         KitTheme::change(theme_mode(dark), Some(window), cx);
         let remembered = settings::get(cx);
@@ -241,6 +247,7 @@ impl Viewer {
         let me = cx.entity().downgrade();
         let styles = cx.new(|cx| StylePanel::new(me, window, cx));
         let mut viewer = Self {
+            welcome,
             canvas_session: None,
             tools: Default::default(),
             wire: None,
@@ -286,7 +293,12 @@ impl Viewer {
             _watch: watch,
             _subscriptions: vec![edits, appearance, chosen, resized],
         };
-        viewer.refresh(window, cx);
+        if welcome {
+            window.set_window_title("Sirene");
+            window.focus(&viewer.focus, cx);
+        } else {
+            viewer.refresh(window, cx);
+        }
         viewer
     }
 
@@ -392,9 +404,17 @@ impl Viewer {
 
     /// Shows `doc` in place of the current document.
     pub fn set_document(&mut self, doc: Document, window: &mut Window, cx: &mut Context<Self>) {
+        let was_welcome = std::mem::take(&mut self.welcome);
         self.board = Board::default();
         self.doc = doc;
         self.show_fresh(window, cx);
+        if was_welcome {
+            if self.show_source && self.doc.project.is_none() {
+                self.source.update(cx, |s, cx| s.focus(window, cx));
+            } else {
+                window.focus(&self.drawing_focus, cx);
+            }
+        }
     }
 
     /// Starts over on the diagram the document shows: no selection or drawing history, fitted.
@@ -1451,6 +1471,9 @@ fn status_with_errors(
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.welcome {
+            return self.welcome_screen(cx).into_any_element();
+        }
         // On macOS entering a native space is asynchronous. Only treat a return
         // to windowed mode as an exit after observing fullscreen at least once.
         if let Some(session) = &mut self.canvas_session {
@@ -1957,6 +1980,7 @@ impl Render for Viewer {
                         ),
                 )
             })
+            .into_any_element()
     }
 }
 

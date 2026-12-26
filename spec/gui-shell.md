@@ -6,9 +6,13 @@ The app window (`crates/sirene-gui`): one window per diagram file. Tests:
 
 ## GUISHE-1 Launching
 
-`sirene_gui::run(paths)` starts the app and opens one window per path, or one new document
-(WYSIWY-7) when there are none. Files the platform asks the app to open (`file://` URLs, e.g. from Finder) open
-in new windows; a URL naming a host other than `localhost` is ignored. A file that a window
+`sirene_gui::run(paths)` starts the app and opens one window per path, or a welcome screen
+when there are none. The welcome screen offers New Workspace, New Project,
+Open and recently opened .sirene projects in recency order. Show the enclosing
+folder name for project.sirene and the full path for each entry. Cancelling a
+dialog leaves the welcome screen in place. File > New opens a scratch diagram.
+Platform file-open requests (`file://` URLs from Finder) reuse the welcome
+window when present. A URL naming a host other than `localhost` is ignored. A file that a window
 already shows (compared after resolving links and `..`) brings that window forward instead of
 opening another, however it is opened. The app quits when its last window closes.
 
@@ -310,7 +314,7 @@ actions. Each starts from the standard starter diagram. Save Project As
 and Save as Folder Project continue to convert the current document.
 Cancel leaves the window unchanged. Creation never overwrites a file or
 reuses an existing directory. On success open the new project, reusing
-only an unedited Untitled window, and add its manifest or file to Recents.
+only a welcome or unedited Untitled window, and add its manifest or file to Recents.
 
 ### Explorer directories
 

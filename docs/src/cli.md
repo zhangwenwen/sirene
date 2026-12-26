@@ -1,7 +1,7 @@
 # Command line
 
 ```
-sirene [FILE...]              open each FILE in the editor, or a new document
+sirene [FILE...]              open each FILE in the editor, or the welcome screen
 sirene ascii [FILE|-]         print a diagram, or a Markdown file's diagrams, as ASCII text
 sirene text [FILE|-]          the same, with box-drawing characters
 sirene svg [FILE|DIR|-]       print or write SVG
@@ -36,8 +36,8 @@ page, or one with `--page N`; `ascii` and `text` are refused.
 
 ## Opening files
 
-`sirene a.mmd b.mmd` opens a window for each file; `sirene` alone opens a new document with a
-starter flowchart. A FILE named like a command needs a path prefix (`sirene ./ascii`). A FILE that
+`sirene a.mmd b.mmd` opens a window for each file; `sirene` alone shows the project
+welcome screen. A FILE named like a command needs a path prefix (`sirene ./ascii`). A FILE that
 does not exist and looks like a mistyped command is refused:
 
 ```
