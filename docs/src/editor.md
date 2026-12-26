@@ -396,7 +396,7 @@ matches. Trace and Diff colors are temporary and excluded from exports.
 ## Multiple flowcharts in one source pane
 
 In the Sirene editor, paste consecutive Mermaid flowcharts into an untitled document or open
-`sirene examples/attention.mmd`. Start each chart on its own line with a header such as
+`sirene examples/editor/attention.mmd`. Start each chart on its own line with a header such as
 `flowchart LR` or `graph TD`. Each chart has its own node IDs. Click a diagram to jump to
 its source. Saving keeps the complete buffer.
 

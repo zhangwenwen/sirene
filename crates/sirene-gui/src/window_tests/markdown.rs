@@ -372,24 +372,20 @@ fn mixed_canvas_exports_every_block(cx: &mut TestAppContext) {
     assert!(std::fs::read(png).unwrap().starts_with(b"\x89PNG"));
 }
 
-const ATTENTION: &str = r#"flowchart LR
-    A[Object Query] --> B[Depth Cross Attention]
-    D[Depth Embedding] --> B
-    B --> C[Add & Norm]
-    C --> E[Self Attention]
-    E --> F[Add & Norm]
-    F --> G[Deformable Cross Attention]
-    V[Visual Embedding] --> G
-    G --> H[Add & Norm]
-    H --> I[FFN]
-    I --> J[Updated Query]"#;
+fn attention_pair() -> (&'static str, &'static str) {
+    include_str!("../../../../examples/editor/attention.mmd")
+        .trim_end()
+        .split_once("\n\n")
+        .expect("two flowcharts separated by a blank line")
+}
 
 #[gpui::test]
 fn consecutive_flowcharts_share_the_editor(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = write(dir.path(), "attention.mmd", "");
     let (viewer, cx) = open(cx, Document::open(&path));
-    let both = format!("{ATTENTION}\n    \n{ATTENTION}");
+    let (first, second) = attention_pair();
+    let both = format!("{first}\n    \n{second}");
     cx.update(|window, cx| {
         viewer
             .read(cx)
@@ -421,7 +417,7 @@ fn consecutive_flowcharts_share_the_editor(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
     let mut doc = Document::open(&path);
     assert_eq!(doc.block_info(), Some((1, 2, 1)));
-    assert_eq!(doc.source, format!("{ATTENTION}\n    \n"));
+    assert_eq!(doc.source, format!("{first}\n    \n"));
     assert!(doc.show_block(1));
     assert!(doc.source.contains("New node"));
 }
@@ -437,6 +433,6 @@ fn flowchart_headers_must_be_top_level() {
     assert_eq!(doc.block_info(), Some((1, 2, 1)));
     assert!(doc.show_block(1));
     assert_eq!(doc.source, "  flowchart LR; C --> D\r\n");
-    doc.set_source(ATTENTION.to_owned());
+    doc.set_source(attention_pair().0.to_owned());
     assert_eq!(doc.block_info(), None);
 }
