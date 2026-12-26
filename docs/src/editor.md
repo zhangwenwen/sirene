@@ -313,6 +313,9 @@ may reject the new fields.
 2. Check the selected count beside **Canvas**. Click **PNG** or **SVG**
    there for a cropped image with 16 units of space around the selection.
    **File > Export** and **Copy Image** also use the selected objects.
+   When the image contains two or more objects, each keeps its frame and
+   title. A single object has no frame or title, including when filtering
+   out notes leaves only one diagram.
 3. Right-click a selected object and open **Export Selection**. Choose
    **Include Notes** for cards and **Include Connections** for links with
    both ends in the exported set. **Transparent Background** clears the

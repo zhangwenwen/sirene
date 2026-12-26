@@ -169,7 +169,7 @@ impl Board {
                 size(bounds.size.width, px(HEADER * camera.zoom)),
             );
             window.paint_quad(gpui::fill(header, paint::color(theme.cluster_fill)));
-            let title = tile.title.clone();
+            let title = format!("⠿  {}", tile.title);
             let text_size = px(13. * camera.zoom);
             let line = window.text_system().shape_line(
                 title.clone().into(),
@@ -409,11 +409,14 @@ impl Viewer {
     }
 
     pub(crate) fn tile_selection_scene(&self, w: &Window) -> Option<Scene> {
-        let bodies = self.selected_bodies(w);
+        let mut bodies = self.selected_bodies(w);
         if bodies.is_empty() {
             return None;
         }
         let theme = self.export_theme();
+        // Decide after filtering. Individual exports use selected_bodies directly.
+        let framed = bodies.len() > 1;
+        let header = if framed { HEADER } else { 0. };
         let mut lo = Pt::new(f32::INFINITY, f32::INFINITY);
         let mut hi = Pt::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut include = |p: Pt| {
@@ -423,29 +426,34 @@ impl Viewer {
             hi.y = hi.y.max(p.y);
         };
         let mut links = Vec::new();
-        for (&i, scene) in &bodies {
+        for (&i, scene) in &mut bodies {
             let tile = &self.board.tiles[i];
-            include(tile.origin);
+            if framed {
+                scene.width = scene.width.max(tile.width());
+            }
+            include(Pt::new(tile.origin.x, tile.origin.y - header));
             include(Pt::new(
                 tile.origin.x + scene.width,
                 tile.origin.y + scene.height,
             ));
-            if self.selection_options.omit_links {
-                continue;
-            }
-            for link in &tile.links {
-                let Some(target) = bodies.get(&link.target) else {
-                    continue;
-                };
-                let rel = &tile.relations[link.index];
-                let a = tile.export_endpoint(rel.node.as_deref(), scene);
-                let b = self.board.tiles[link.target]
-                    .export_endpoint(rel.target_node.as_deref(), target);
-                let path = curve::ExportLink::new(a, b, link.annotation, self.board.style);
-                for p in path.bounds() {
-                    include(Pt::new(p.x.into(), p.y.into()));
+        }
+        if framed && !self.selection_options.omit_links {
+            for (&i, scene) in &bodies {
+                let tile = &self.board.tiles[i];
+                for link in &tile.links {
+                    let Some(target) = bodies.get(&link.target) else {
+                        continue;
+                    };
+                    let rel = &tile.relations[link.index];
+                    let a = tile.export_endpoint(rel.node.as_deref(), scene);
+                    let b = self.board.tiles[link.target]
+                        .export_endpoint(rel.target_node.as_deref(), target);
+                    let path = curve::ExportLink::new(a, b, link.annotation, self.board.style);
+                    for p in path.bounds() {
+                        include(Pt::new(p.x.into(), p.y.into()));
+                    }
+                    links.push(path);
                 }
-                links.push(path);
             }
         }
         let offset = Pt::new(16. - lo.x, 16. - lo.y);
@@ -457,8 +465,12 @@ impl Viewer {
         let mut out = Scene::new(hi.x - lo.x + 32., hi.y - lo.y + 32., bg, vec![]);
         for i in self.board.order() {
             if let Some(scene) = bodies.get(&i) {
-                let p = self.board.tiles[i].origin;
-                out.append_at(scene, Pt::new(p.x + offset.x, p.y + offset.y));
+                let tile = &self.board.tiles[i];
+                let p = Pt::new(tile.origin.x + offset.x, tile.origin.y + offset.y);
+                out.append_at(scene, p);
+                if framed {
+                    tile.append_frame(&mut out, p, scene, &theme);
+                }
             }
         }
         for link in links {
@@ -540,9 +552,10 @@ impl Viewer {
                 Rc::new(scene)
             };
             let name = graph.map_or_else(|| format!("Diagram {}", i + 1), |g| g.name.clone());
-            let title = format!("⠿  {}", name.chars().take(80).collect::<String>());
-            let title_width = sirene_core::scene::TextMetrics::width(&metrics, &title, 13.)
-                + if graph.is_some() { 40. } else { 24. };
+            let title = name.chars().take(80).collect::<String>();
+            let title_width =
+                sirene_core::scene::TextMetrics::width(&metrics, &format!("⠿  {title}"), 13.)
+                    + if graph.is_some() { 40. } else { 24. };
             let photo = graph.filter(|g| g.photo() && !g.collapsed).and_then(|g| {
                 old.filter(|t| g.id.is_some() && t.object == g.id)
                     .and_then(|t| t.photo.clone())
@@ -872,12 +885,47 @@ type Area = Bounds<Pixels>;
 type Screen = Point<Pixels>;
 
 impl Tile {
-    // Editor headers are omitted, so attach unanchored links to the exported body.
+    /// A neutral frame with no editor handles, selection tint or link ports.
+    fn append_frame(&self, out: &mut Scene, p: Pt, body: &Scene, theme: &Theme) {
+        use sirene_core::scene::{Element, Owner, Primitive, Segment, Stroke};
+        let left = p.x;
+        let right = p.x + body.width;
+        let top = p.y - HEADER;
+        let rect = |bottom| {
+            vec![
+                Segment::Move(Pt::new(left, top)),
+                Segment::Line(Pt::new(right, top)),
+                Segment::Line(Pt::new(right, bottom)),
+                Segment::Line(Pt::new(left, bottom)),
+                Segment::Close,
+            ]
+        };
+        let border = Stroke::new(1., theme.cluster_stroke);
+        let mut draw = |primitive| out.elements.push(Element::new(Owner::Diagram, primitive));
+        draw(Primitive::path(rect(p.y), Some(theme.cluster_fill), None));
+        draw(Primitive::path(
+            vec![
+                Segment::Move(Pt::new(left, p.y)),
+                Segment::Line(Pt::new(right, p.y)),
+            ],
+            None,
+            Some(border),
+        ));
+        draw(Primitive::text(
+            &self.title,
+            Pt::new(left + body.width * 0.5, top + HEADER * 0.5),
+            13.,
+            theme.text,
+        ));
+        draw(Primitive::path(rect(p.y + body.height), None, Some(border)));
+    }
+
+    // Object links meet the frame. Node anchors remain relative to the body.
     fn export_endpoint(&self, key: Option<&str>, scene: &Scene) -> Area {
         let (a, b) = key
             .and_then(|k| self.anchors.get(k))
             .copied()
-            .unwrap_or((Pt::default(), Pt::new(scene.width, scene.height)));
+            .unwrap_or((Pt::new(0., -HEADER), Pt::new(scene.width, scene.height)));
         Bounds::new(
             point(px(self.origin.x + a.x), px(self.origin.y + a.y)),
             size(px(b.x - a.x), px(b.y - a.y)),

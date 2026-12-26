@@ -418,3 +418,8 @@ project links follow the connection settings. Export options filter notes
 and links and can override transparency without changing global settings.
 Separate exports create unique files. Batch edits undo as a unit and
 cannot remove the last project object.
+
+For selection exports and clipboard images, count objects after filtering.
+Two or more bodies include neutral frames and titles. Object links attach
+to the frame, node links to their original anchors. A lone body and every
+individually exported file omit the frame and title.

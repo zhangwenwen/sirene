@@ -1449,6 +1449,9 @@ fn batch_selection_exports_only_internal_links_and_writes_unique_files(cx: &mut 
         assert_eq!(v.tiles_selected.len(), 2);
         let all = v.selection_scene(w).unwrap();
         assert!(all.height < 310.);
+        let titles=|scene:&sirene_core::scene::Scene|scene.elements.iter().filter(|e|matches!(&e.primitive,sirene_core::scene::Primitive::Text{text,..} if text=="A")).count();
+        assert_eq!(titles(&all),2);
+        assert!(!sirene_core::scene::svg::write(&all).contains("⠿"));
         v.selection_options.omit_links = true;
         let plain = v.selection_scene(w).unwrap();
         assert_eq!(plain.elements.len() + 1, all.elements.len());
@@ -1457,6 +1460,11 @@ fn batch_selection_exports_only_internal_links_and_writes_unique_files(cx: &mut 
         let just = v.selection_scene(w).unwrap();
         assert_eq!(just.background.a, 0);
         assert!(just.width < plain.width);
+        assert_eq!(titles(&just),0);
+        assert_eq!(just.height,v.board.tiles[0].scene.height+32.);
+        v.tiles_selected.remove(&1);
+        assert_eq!(v.selection_scene(w).unwrap(),just);
+        v.tiles_selected.insert(1);
         v.selection_options = Default::default();
         assert!(!v.doc.is_edited());
     });
@@ -1489,11 +1497,9 @@ fn batch_selection_exports_only_internal_links_and_writes_unique_files(cx: &mut 
     }
     assert_eq!(std::fs::read_to_string(old).unwrap(), "keep");
     for (name, label) in [("A-2.svg", "SelectedModel"), ("A-3.svg", "IncludedNote")] {
-        assert!(
-            std::fs::read_to_string(dir.path().join(name))
-                .unwrap()
-                .contains(label)
-        );
+        let file = std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert!(file.contains(label));
+        assert!(!file.contains(">A</text>"));
     }
     for name in ["A.png", "A-2.png"] {
         assert!(
