@@ -140,7 +140,7 @@ impl Viewer {
                 .edges
                 .get(i)
                 .is_some_and(|e| keep.contains(e.from.as_str()) && keep.contains(e.to.as_str())),
-            Owner::Diagram => false,
+            _ => false,
         });
     }
     pub(super) fn filter_focus(&self, scene: &mut Scene) {
@@ -200,12 +200,12 @@ impl Viewer {
         if !lo.x.is_finite() {
             return None;
         }
-        let mut result = Scene {
-            elements: vec![],
-            width: hi.x - lo.x + 32.,
-            height: hi.y - lo.y + 32.,
-            background: part.background,
-        };
+        let mut result = Scene::new(
+            hi.x - lo.x + 32.,
+            hi.y - lo.y + 32.,
+            part.background,
+            vec![],
+        );
         result.append_at(&part, Pt::new(16. - lo.x, 16. - lo.y));
         Some(result)
     }
@@ -223,12 +223,7 @@ impl Viewer {
         if extras.notes.is_empty() {
             return None;
         }
-        let mut overlay = Scene {
-            width: scene.width,
-            height: scene.height,
-            background: scene.background,
-            elements: Vec::new(),
-        };
+        let mut overlay = Scene::new(scene.width, scene.height, scene.background, Vec::new());
         for (key, text) in &extras.notes {
             let Some(i) = chart.nodes.iter().position(|n| n.id == *key) else {
                 continue;
@@ -237,20 +232,19 @@ impl Viewer {
             let Some((a, b)) = scene.bounds(owner) else {
                 continue;
             };
-            overlay.elements.push(Element {
+            overlay.elements.push(Element::new(
                 owner,
-                primitive: Primitive::Text {
-                    text: format!("✎ {text}"),
-                    center: Pt::new((a.x + b.x) / 2., b.y + 11.),
-                    size: 13.,
-                    color: if self.dark {
+                Primitive::text(
+                    format!("✎ {text}"),
+                    Pt::new((a.x + b.x) / 2., b.y + 11.),
+                    13.,
+                    if self.dark {
                         Color::rgb(0xffce73)
                     } else {
                         Color::rgb(0x984400)
                     },
-                    style: Default::default(),
-                },
-            });
+                ),
+            ));
         }
         Some(overlay)
     }

@@ -157,7 +157,7 @@ fn plantuml_directives_settings_and_colors() {
     let got = labels("@startuml\n!def|\n@enduml", None);
     assert_eq!(got, ["!define", "!definelong"]);
     let got = labels("@startuml\nA -> B : %str|\n@enduml", None);
-    assert_eq!(got, ["%strlen", "%string"]);
+    assert_eq!(got, ["%strlen", "%string", "%strpos"]);
     let got = labels("@startuml\nskinparam ArrowC|\n@enduml", None);
     assert_eq!(got, ["ArrowColor"]);
     let got = labels("@startuml\nskinparam Backg|\n@enduml", None);
@@ -277,6 +277,24 @@ fn document_symbols() {
             ("C".to_owned(), SymbolKind::Node, "C".to_owned()),
         ]
     );
+}
+
+/// Ids that are not in the source are not shown or completed.
+#[test]
+fn made_up_names_are_shown_as_written() {
+    let names = |src: &str| -> Vec<String> {
+        for c in complete(src, src.len(), None) {
+            assert!(!c.label.contains([':', '*']), "{}", c.label);
+        }
+        symbols(src, None).into_iter().map(|s| s.name).collect()
+    };
+    assert_eq!(names("stateDiagram-v2\n  [*] --> A\n  "), ["[*]", "A"]);
+    assert_eq!(
+        names("classDiagram\n  class A\n  note \"Look here\"\n  "),
+        ["A", "Look here"]
+    );
+    let steps = names("@startuml\nstart\n:Read it;\nstop\n@enduml\n");
+    assert!(steps.contains(&"Read it".to_owned()), "{steps:?}");
 }
 
 #[test]
@@ -504,4 +522,247 @@ fn docs_markdown_at_many_offsets() {
             ));
         }
     }
+}
+
+/// A span over several code lines is split at each, past the quote markers, and a large block's
+/// spans are its code's, moved by the opening fence.
+#[test]
+fn markdown_spans_by_line() {
+    let md = "> ```dot\n> /* one\n> two */ a\n> ```\n";
+    let got: Vec<(&str, Class)> = markdown::highlight(md)
+        .into_iter()
+        .map(|(r, c)| (&md[r], c))
+        .collect();
+    assert!(
+        got.starts_with(&[("/* one", Class::Comment), ("two */", Class::Comment)]),
+        "{got:?}"
+    );
+
+    let code: String = (0..3000).map(|i| format!("a{i}->b{i};\n")).collect();
+    let md = format!("```dot\ndigraph{{\n{code}}}\n```\n");
+    let shift = "```dot\n".len();
+    let want: Vec<(Range<usize>, Class)> =
+        highlight::highlight(&md[shift..md.len() - "```\n".len()], Some(Lang::Dot))
+            .into_iter()
+            .map(|(r, c)| (r.start + shift..r.end + shift, c))
+            .collect();
+    assert_eq!(markdown::highlight(&md), want);
+}
+
+/// Names are found in one pass over the words, and a name with other characters by search.
+#[test]
+#[allow(
+    clippy::single_range_in_vec_init,
+    reason = "lists of one byte range each"
+)]
+fn names_from_one_word_pass() {
+    let words = word_runs("a_b c1 é a_b-x");
+    assert_eq!(words["a_b"], [0..3, 10..13]);
+    assert_eq!(words["é"], [7..9]);
+    assert_eq!(words["x"], [14..15]);
+
+    let src: String = std::iter::once("sequenceDiagram\n".to_owned())
+        .chain((0..2000).map(|i| format!("  p{i}->>q{i}: hi p{i}\n")))
+        .collect();
+    let got = symbols(&src, None);
+    assert_eq!(got.len(), 4000);
+    assert!(got.iter().all(|s| src[s.range.clone()] == s.name));
+    let at = src.find("p7->>").unwrap();
+    assert_eq!(references(&src, at, None), [at..at + 2]);
+
+    let (src, offset) =
+        at_cursor("gitGraph\n  commit\n  branch feat-1\n  checkout |feat-1\n  commit\n");
+    let refs = references(&src, offset, None);
+    assert_eq!(refs.len(), 2, "{refs:?}");
+    assert!(refs.iter().all(|r| &src[r.clone()] == "feat-1"), "{refs:?}");
+}
+
+/// `src` with its mentions of the name at the `|` in it marked `<...>`.
+fn marked(src: &str) -> String {
+    let (src, offset) = at_cursor(src);
+    let mut out = String::new();
+    let mut at = 0;
+    for r in references(&src, offset, None) {
+        out.push_str(&src[at..r.start]);
+        out.push('<');
+        out.push_str(&src[r.clone()]);
+        out.push('>');
+        at = r.end;
+    }
+    out + &src[at..]
+}
+
+/// Every statement that names a node, participant, or cluster is a mention; text is not.
+#[test]
+fn mentions_in_every_statement() {
+    for (src, want) in [
+        (
+            "flowchart LR\n  |A[one A] --> B\n  style A fill:#f00\n  class A,B A\n  A:::big\n  click A \"A\"\n  classDef A fill:#fff\n",
+            "flowchart LR\n  <A>[one A] --> B\n  style <A> fill:#f00\n  class <A>,B A\n  <A>:::big\n  click <A> \"A\"\n  classDef A fill:#fff\n",
+        ),
+        (
+            "---\ntitle: x\n---\nclassDiagram\n  class |Foo {\n    +int x\n  }\n  Foo <|-- Bar\n  note for Foo \"Foo is\"\n  style Foo fill:#f00\n  cssClass \"Foo,Bar\" x\n",
+            "---\ntitle: x\n---\nclassDiagram\n  class <Foo> {\n    +int x\n  }\n  <Foo> <|-- Bar\n  note for <Foo> \"Foo is\"\n  style <Foo> fill:#f00\n  cssClass \"<Foo>,Bar\" x\n",
+        ),
+        (
+            "stateDiagram-v2\n  |s1 --> s2\n  note right of s1 : hi s1\n  class s1 big\n",
+            "stateDiagram-v2\n  <s1> --> s2\n  note right of <s1> : hi s1\n  class <s1> big\n",
+        ),
+        (
+            "erDiagram\n  |CUST ||--o{ ORD : has\n  style CUST fill:#f00\n",
+            "erDiagram\n  <CUST> ||--o{ ORD : has\n  style <CUST> fill:#f00\n",
+        ),
+        (
+            "sequenceDiagram\n  title A is A\n  accDescr {\n    A here\n  }\n  |A->>B: hi A\n  alt A is up\n  activate A\n  else A down\n  end\n",
+            "sequenceDiagram\n  title A is A\n  accDescr {\n    A here\n  }\n  <A>->>B: hi A\n  alt A is up\n  activate <A>\n  else A down\n  end\n",
+        ),
+        (
+            "@startuml\ntitle A is A\nlegend\nA here\nend legend\nparticipant |A\nnote over A\nA in note\nend note\nnote over A : A\nA -> B : A\ngroup A\nend\n== A ==\n@enduml\n",
+            "@startuml\ntitle A is A\nlegend\nA here\nend legend\nparticipant <A>\nnote over <A>\nA in note\nend note\nnote over <A> : A\n<A> -> B : A\ngroup A\nend\n== A ==\n@enduml\n",
+        ),
+        (
+            "@startuml\nclass |Foo {\n x\n}\nFoo <|-- Bar\nnote left of Foo : hi\nhide Foo members\n@enduml\n",
+            "@startuml\nclass <Foo> {\n x\n}\n<Foo> <|-- Bar\nnote left of <Foo> : hi\nhide <Foo> members\n@enduml\n",
+        ),
+        (
+            "@startuml\n[First thing] as |F\n[Second thing]\nF --> [Second thing] : F\n@enduml\n",
+            "@startuml\n[First thing] as <F>\n[Second thing]\n<F> --> [Second thing] : F\n@enduml\n",
+        ),
+        (
+            "digraph a { |a -> b; a [label=\"a\"]; c:a -> a:n }\n",
+            "digraph a { <a> -> b; <a> [label=\"a\"]; c:a -> <a>:n }\n",
+        ),
+    ] {
+        assert_eq!(marked(src), want);
+    }
+}
+
+#[test]
+fn renames() {
+    let renamed = |src: &str, to: &str| -> Result<String, String> {
+        let (src, offset) = at_cursor(src);
+        let mut out = src.clone();
+        let ranges = rename(&src, offset, to, None).map_err(|e| e.to_string())?;
+        for r in ranges.into_iter().rev() {
+            out.replace_range(r, to);
+        }
+        Ok(out)
+    };
+    assert_eq!(
+        renamed(
+            "flowchart LR\n  |A[one A] --> B\n  style A fill:#f00\n  B --> A\n",
+            "start"
+        )
+        .unwrap(),
+        "flowchart LR\n  start[one A] --> B\n  style start fill:#f00\n  B --> start\n"
+    );
+    assert_eq!(
+        renamed(
+            "digraph { |\"my node\" -> b; b -> \"my node\" }",
+            "your node"
+        )
+        .unwrap(),
+        "digraph { \"your node\" -> b; b -> \"your node\" }"
+    );
+    let src = "flowchart LR\n  |A --> B\n";
+    assert_eq!(renamed(src, "A").unwrap(), "flowchart LR\n  A --> B\n");
+    assert_eq!(
+        renamed(src, "B").unwrap_err(),
+        "the diagram already has a `B`"
+    );
+    for bad in ["", "a b", "x[y]", "end", "a --> c", "C;D", "%% x"] {
+        assert_eq!(
+            renamed(src, bad).unwrap_err(),
+            format!("`{bad}` cannot be written as a name here"),
+        );
+    }
+    assert_eq!(
+        renamed("|flowchart LR\n  A\n", "x").unwrap_err(),
+        "there is no name here to rename"
+    );
+
+    // Not inside a longer name, nor over itself.
+    assert_eq!(
+        renamed(
+            "flowchart LR\n  |a --> a-b\n  style a-b fill:#f00\n  a-b --> a\n",
+            "x"
+        )
+        .unwrap(),
+        "flowchart LR\n  x --> a-b\n  style a-b fill:#f00\n  a-b --> x\n"
+    );
+    assert_eq!(
+        renamed(
+            "flowchart LR\n  |a-a --> a-a-a\n  style a-a-a fill:#f00\n",
+            "x"
+        )
+        .unwrap(),
+        "flowchart LR\n  x --> a-a-a\n  style a-a-a fill:#f00\n"
+    );
+
+    let (src, offset) = at_cursor("flowchart LR\n  |A[one A] --> B\n");
+    assert_eq!(renamable(&src, offset, None), Some(offset..offset + 1));
+    assert_eq!(renamable(&src, 3, None), None);
+
+    let md = "```mermaid\nflowchart LR\n  A --> B\n```\n\n> ```dot\n> digraph { A -> b; b -> A }\n> ```\n";
+    let at = md.rfind("A }").unwrap();
+    let first = md.find("A ->").unwrap();
+    assert_eq!(
+        markdown::rename(md, at, "C").unwrap(),
+        [first..first + 1, at..at + 1]
+    );
+    assert_eq!(markdown::renamable(md, at), Some(at..at + 1));
+    assert!(markdown::rename(md, md.len(), "C").is_err());
+}
+
+/// The names written in the valid fixtures can be renamed.
+#[test]
+fn fixtures_rename_every_name() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut refused = Vec::new();
+    let mut renamed = 0;
+    let mut dirs = vec![dir];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let Some(lang) = Lang::of_path(&path).filter(|_| dir.ends_with("valid")) else {
+                continue;
+            };
+            let src = std::fs::read_to_string(&path).unwrap();
+            for s in symbols(&src, Some(lang)) {
+                match rename(&src, s.range.start, "renamed1", Some(lang)) {
+                    Ok(_) => renamed += 1,
+                    // An activity's step, a state's `[*]`, and the like.
+                    Err(e) if e.to_string().ends_with("is not written as a name") => {}
+                    Err(_) => {
+                        let file = path.file_name().unwrap().to_string_lossy();
+                        refused.push(format!("{file} {}", s.name));
+                    }
+                }
+            }
+        }
+    }
+    refused.sort();
+    refused.dedup();
+    // The branch a git graph starts on, a DOT cluster's prefix, and names in
+    // brackets in Chen diagrams and WBSs.
+    assert_eq!(
+        refused,
+        [
+            "basic.mmd main",
+            "chen.puml GUEST",
+            "chen.puml MEMBER",
+            "clusters.dot cluster_0",
+            "clusters.dot cluster_1",
+            "features.mmd main",
+            "upward.mmd main",
+            "vertical.mmd main",
+            "wbs.puml P",
+            "wbs.puml T",
+        ]
+    );
+    assert!(renamed > 500, "{renamed}");
 }

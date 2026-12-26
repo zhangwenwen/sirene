@@ -96,6 +96,46 @@ fn ascii_refuses_a_drawing() {
         ));
 }
 
+/// `ascii` and `text` have no `--page` or `--output`, so a drawing of several pages gets the
+/// no-text-form error, not advice to use them (CLI-17).
+#[test]
+fn text_commands_refuse_a_drawing_of_several_pages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("deck.vsdx");
+    std::fs::write(&file, two_pages()).unwrap();
+    for command in ["ascii", "text"] {
+        sirene()
+            .arg(command)
+            .arg(&file)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("error: a Visio drawing has no text form\n");
+    }
+}
+
+/// A page path `STEM-N.EXT` that is the input is refused before any page is written (CLI-5).
+#[test]
+fn page_outputs_never_overwrite_the_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("deck-1.vsdx");
+    let package = two_pages();
+    std::fs::write(&file, &package).unwrap();
+    sirene()
+        .arg("svg")
+        .arg(&file)
+        .arg("-o")
+        .arg(tmp.path().join("deck.vsdx"))
+        .assert()
+        .code(1)
+        .stderr(format!(
+            "error: refusing to overwrite the input {}; use --output\n",
+            file.display()
+        ));
+    assert_eq!(std::fs::read(&file).unwrap(), package);
+    assert!(!tmp.path().join("deck-2.vsdx").exists());
+}
+
 #[test]
 fn pages_are_chosen_or_written_as_stem_n() {
     let tmp = tempfile::tempdir().unwrap();
@@ -163,6 +203,27 @@ fn a_directory_scan_picks_up_vsdx_files() {
     std::fs::write(tmp.path().join("a.vsdx"), one_page()).unwrap();
     sirene().arg("svg").arg(tmp.path()).assert().success();
     assert!(tmp.path().join("a.svg").exists());
+}
+
+/// A drawing's `STEM-N` page that another file in the directory writes skips the drawing (CLI-9).
+#[test]
+fn a_directory_page_collision_skips_the_drawing() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("deck.vsdx"), two_pages()).unwrap();
+    std::fs::write(tmp.path().join("deck-1.mmd"), "flowchart LR\n  A --> B\n").unwrap();
+    sirene()
+        .arg("svg")
+        .arg(tmp.path())
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("error: skipping ")
+                .and(predicate::str::contains("deck.vsdx; "))
+                .and(predicate::str::contains("deck-1.mmd also writes ")),
+        );
+    let first = std::fs::read_to_string(tmp.path().join("deck-1.svg")).unwrap();
+    assert!(!first.contains("576"), "{first}");
+    assert!(!tmp.path().join("deck-2.svg").exists());
 }
 
 #[test]

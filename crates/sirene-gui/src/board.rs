@@ -108,12 +108,12 @@ impl Board {
     pub fn composite(&self, theme: &Theme) -> Scene {
         let (lo, hi) = self.extent();
         let margin = 16.;
-        let mut scene = Scene {
-            width: hi.x - lo.x + 2. * margin,
-            height: hi.y - lo.y - HEADER + 2. * margin,
-            background: theme.background,
-            elements: Vec::new(),
-        };
+        let mut scene = Scene::new(
+            hi.x - lo.x + 2. * margin,
+            hi.y - lo.y - HEADER + 2. * margin,
+            theme.background,
+            Vec::new(),
+        );
         for i in self.order() {
             let tile = &self.tiles[i];
             scene.append_at(

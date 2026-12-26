@@ -1,3 +1,14 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
 //! `sirene-core` for JavaScript on `wasm32-unknown-unknown` (WORKSP-11). The docs site draws
 //! diagrams in the browser with it, through `docs/assets/sirene-wasm.js`, and CI renders every
 //! file in `examples/` with it under Node (`scripts/wasm-test.mjs`).
@@ -12,7 +23,7 @@
 //! 3. `output_ptr`/`output_len` locate the drawing (SVG or ASCII text, or PNG bytes), or the error
 //!    message after a 1. `diagnostics_ptr`/`diagnostics_len` locate a JSON array of the problems
 //!    found reading the source: `{"severity", "line", "column", "message"}`, line and column
-//!    1-based, column in characters.
+//!    1-based, column in UTF-16 code units (a leading byte order mark not counted).
 //!
 //! `highlight(lang)` reads the same input and writes the spans to color to the output named by
 //! `highlight_ptr`/`highlight_len`: a JSON array of `[start, end, "class"]`, offsets in UTF-16 code
@@ -373,7 +384,8 @@ pub fn draw_styled(
     } else {
         diagram::lower_as(src, lang)
     };
-    let diagnostics = diagnostics_json(src, &lowered);
+    #[cfg_attr(not(feature = "png"), allow(unused_mut))]
+    let mut diagnostics = diagnostics_json(src, &lowered);
     let pages = lowered.page_count();
     let Some(lowered) = lowered.with_page(page) else {
         let message = format!("page {page} is out of range; the drawing has {pages} pages");
@@ -387,7 +399,24 @@ pub fn draw_styled(
         FORMAT_ASCII => lowered.ascii(&Options::ASCII).map(String::into_bytes),
         FORMAT_TEXT => lowered.ascii(&Options::UNICODE).map(String::into_bytes),
         #[cfg(feature = "png")]
-        FORMAT_PNG => lowered.png(&theme, sirene_core::scene::png::Quality::Draft, None),
+        FORMAT_PNG => {
+            use sirene_core::scene::png;
+
+            // The module has the embedded font only: say what it leaves out.
+            if let Ok(scene) = lowered.scene(&png::FontMetrics, &theme)
+                && let missing = png::missing_glyphs(&scene, None)
+                && !missing.is_empty()
+            {
+                let mut lowered = lowered.clone();
+                let chars: String = missing.iter().take(16).collect();
+                lowered.diagnostics.push(sirene_core::Diagnostic::warning(
+                    sirene_core::TextRange::default(),
+                    format!("the embedded font has no glyph for some characters, such as {chars}"),
+                ));
+                diagnostics = diagnostics_json(src, &lowered);
+            }
+            lowered.png(&theme, png::Quality::Draft, None)
+        }
         _ => {
             return (
                 Err(format!("unknown format code {format}")),
@@ -403,7 +432,7 @@ fn diagnostics_json(src: &str, lowered: &Lowered) -> String {
     let index = LineIndex::new(src);
     let items: Vec<String> = (lowered.diagnostics.iter())
         .map(|d| {
-            let (line, column) = index.line_col(d);
+            let (line, column) = index.line_col_utf16(d);
             let severity = d.severity;
             format!(
                 r#"{{"severity":"{severity}","line":{line},"column":{column},"message":{}}}"#,
@@ -537,6 +566,24 @@ mod tests {
         );
         assert!(
             diagnostics.starts_with(r#"[{"severity":"error","line":2,"#),
+            "{diagnostics}"
+        );
+    }
+
+    /// The column counts UTF-16 units, as `highlight` and `complete` do, and skips a leading BOM.
+    #[test]
+    fn diagnostic_columns_in_utf16_units() {
+        // Line 2 is 14 characters and 16 UTF-16 units; the error is at the trailing space.
+        let src = "flowchart LR\n  A[\"\u{1F600}\u{1F600}\"] --> \n";
+        let (_, diagnostics) = draw(src.as_bytes(), FORMAT_SVG, LANG_DETECT, THEME_LIGHT);
+        assert!(
+            diagnostics.starts_with(r#"[{"severity":"error","line":2,"column":16,"#),
+            "{diagnostics}"
+        );
+        let src = "\u{feff}flowchart LR; A -->\n";
+        let (_, diagnostics) = draw(src.as_bytes(), FORMAT_SVG, LANG_DETECT, THEME_LIGHT);
+        assert!(
+            diagnostics.starts_with(r#"[{"severity":"error","line":1,"column":20,"#),
             "{diagnostics}"
         );
     }

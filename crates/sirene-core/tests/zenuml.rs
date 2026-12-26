@@ -63,9 +63,7 @@ fn snapshots() {
             out.push_str(
                 &lowered
                     .diagram
-                    .ascii(&Options {
-                        charset: Charset::Unicode,
-                    })
+                    .ascii(&Options::new(Charset::Unicode))
                     .unwrap(),
             );
             insta::assert_snapshot!(format!("{dir}__{name}"), out, &src);
@@ -82,9 +80,7 @@ fn ascii_charset_snapshots() {
     for (name, src) in fixtures("valid") {
         let out = diagram::lower(&src)
             .diagram
-            .ascii(&Options {
-                charset: Charset::Ascii,
-            })
+            .ascii(&Options::new(Charset::Ascii))
             .unwrap();
         insta::assert_snapshot!(format!("ascii__{name}"), out, &src);
     }
@@ -126,8 +122,8 @@ fn events(s: &Sequence) -> Vec<String> {
             }
             Event::Deactivate(p) => format!("deactivate {}", id(*p)),
             Event::Create(p) => format!("create {}", id(*p)),
-            Event::Start(k, l) => format!("{} {l}", k.keyword()),
-            Event::Divider(l) => format!("divider {l}"),
+            Event::Start(b) => format!("{} {}", b.kind.keyword(), b.label),
+            Event::Divider(d) => format!("divider {}", d.label),
             Event::End => "end".to_owned(),
             other => format!("{other:?}"),
         })
@@ -308,9 +304,7 @@ fn drawing() {
     assert!(texts.contains(&"m()"));
     let ascii = diagram::lower(src)
         .diagram
-        .ascii(&Options {
-            charset: Charset::Ascii,
-        })
+        .ascii(&Options::new(Charset::Ascii))
         .unwrap();
     assert!(
         ascii

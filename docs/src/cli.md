@@ -13,7 +13,8 @@ sirene update                 replace sirene with the latest release
 ```
 
 `svg`, `png`, `ascii`, `text`, `check`, `lsp`, and `completions` never open a window, and work in a build without the GUI.
-With `-`, they read stdin; `svg`, `png`, `ascii`, and `text` also read stdin with no FILE.
+`svg`, `png`, `ascii`, `text`, and `check` read stdin with `-`; all but `check` also read it with
+no FILE.
 
 ## Languages
 
@@ -32,7 +33,8 @@ A `.tex` or `.latex` file (or `--lang latex`, also spelled `tex`) is one formula
 [LaTeX formulas](#latex-formulas). Directories do not pick up `.tex` files.
 
 A `.vsdx` file (or `--lang visio`) is a [Visio drawing](visio.md): `svg` and `png` write each
-page, or one with `--page N`; `ascii` and `text` are refused.
+page, or one with `--page N`; `ascii` and `text` are refused. `--page` is for Visio drawings
+only; with a Markdown file it is a usage error.
 
 ## Opening files
 
@@ -116,7 +118,10 @@ An SVG only names the family, so its viewer needs it installed.
 ## `sirene png`
 
 Writes a PNG, with text drawn in the embedded Noto Sans faces so images are the same on every
-machine, or in the font `--font` names.
+machine, or in the font `--font` names. Characters the embedded fonts lack (Chinese, Japanese,
+Korean, Hebrew, emoji, and others) are drawn in an installed font that has them; when none does,
+they are empty boxes and a warning names them. A minimal container image may need a font package,
+e.g. `fonts-noto-cjk`.
 
 | Option | Meaning |
 |---|---|
@@ -127,7 +132,9 @@ machine, or in the font `--font` names.
 | `--scale N` | pixels per diagram unit, instead of `--quality` |
 
 sirene refuses to write a PNG to a terminal, or to overwrite the input file. Directory and
-Markdown inputs refuse `-o -` with exit status 2.
+Markdown inputs refuse `-o -` with exit status 2. `--scale` takes a finite number above 0.
+
+`svg` and `png` refuse to replace a read-only output file, as a shell redirect would.
 
 ## Directories
 
@@ -185,18 +192,24 @@ named `math`, `latex`, or `tex`, a `$$...$$` block, and an inline `$...$` (GitHu
 opening `$` is not followed by a space, the closing one is not preceded by one or followed by a
 digit, `\$` is a dollar sign, and it stays on its line). Fenced and `$$` formulas are set in
 display style, `$...$` in text style. Code blocks, code spans, and diagram blocks are not read for
-formulas. `--link` links diagram blocks only. In a build without the `math` feature, formulas are
+formulas. `--link` links diagram blocks only, and is a usage error for
+anything but a Markdown file. In a build without the `math` feature, formulas are
 skipped with one warning per file.
 
 ## LaTeX formulas
 
-`sirene svg|png|ascii|check FILE.tex` reads one formula: a bare formula, or one wrapped in
+`sirene svg|png|ascii|text|check FILE.tex` reads one formula: a bare formula, or one wrapped in
 `$$...$$`, `$...$`, `\[...\]`, `\(...\)`, or a `displaymath` or `math` environment. `equation`,
 `align`, `gather`, and the other math environments are passed through. `%` starts a comment. A
 file with `\documentclass` or `\begin{document}` is refused with `full LaTeX documents are not
 supported; give one formula` on its first line, unless the text between `\begin{document}` and
-`\end{document}` is one math block. A formula that does not typeset is drawn as its source, with
-one error at the offending command.
+`\end{document}` is one math block. A byte order mark before the formula is skipped. A formula
+that does not typeset is drawn as its source, with one error at the offending command.
+
+The math fonts (KaTeX's) cover Latin, Greek, and the math symbols. A character of another script
+(Cyrillic, CJK, Hangul, ...), e.g. in `\text{...}`, takes the room of an `M` and draws nothing
+in SVG and PNG; ASCII prints it. A formula with such characters, in a file, Markdown, or a
+diagram's label, gets one warning naming them.
 
 ## `sirene check`
 
@@ -218,13 +231,18 @@ $ sirene check --json guide.md
 ]
 ```
 
+`line` and `column` are `null` for a problem with no place in the text: a file that cannot be
+read, a Visio drawing, or a Markdown file without diagrams.
+
+A directory's Markdown files are not checked; name them, as above.
+
 `--markdown` reads stdin and files of any name as Markdown.
 
 ## `sirene lsp`
 
 Serves the Language Server Protocol over stdin and stdout, for completion, hover, go to
-definition, references, document symbols, highlighting, and diagnostics in editors other than
-sirene's own, in diagram files and in the diagram blocks and formulas of Markdown files. See
+definition, references, rename, document symbols, highlighting, and diagnostics in editors other
+than sirene's own, in diagram files and in the diagram blocks and formulas of Markdown files. See
 [Editor integration](language-server.md) for each editor's setup.
 
 ## `sirene completions`
@@ -237,8 +255,8 @@ sirene completions zsh > ~/.zfunc/_sirene        # with ~/.zfunc in $fpath
 sirene completions fish > ~/.config/fish/completions/sirene.fish
 ```
 
-Each release tarball has these three under `completions/`, with the man page `sirene.1`; the
-Homebrew formula installs them.
+Each release tarball has these three under `completions/`, with the man page `sirene.1`, which
+documents every command's options; the Homebrew formula installs them.
 
 ## `sirene update`
 
@@ -274,8 +292,13 @@ wrote docs/a.png
 ## Diagnostics and exit status
 
 Problems are printed to stderr as `NAME:LINE:COL: error: MESSAGE` (or `warning:`), with LINE and
-COL counting from 1. The diagram is still drawn when there are errors. The exit status is 1 when
-there is an error (in the diagram, or reading or writing a file) and 0 otherwise. Input is read
+COL counting from 1. The diagram is still drawn when there are errors. Terminal control
+characters quoted from the source (escape sequences, bidirectional overrides) print escaped, as
+`\u{1b}`. The exit status is 1 when there is an error (in the diagram, or reading or writing a
+file), 2 for a usage error (an unknown command or option, a bad option value such as
+`--scale 0`, a `--font` that cannot be loaded, `-o -` with a directory or Markdown file, `--page`
+with a Markdown file, `--link` without one, `--watch` on stdin, `ascii` or `text` on a directory,
+or a bad `SIRENE_LOG`), and 0 otherwise. Input is read
 as UTF-8; UTF-16 or other text is an error that says so (exit 1). Each input file or stdin stream
 is limited to 64 MiB (67,108,864 bytes); larger inputs are refused with exit status 1. For a
 Markdown input, the limit applies to the whole file, not each diagram block.
@@ -297,7 +320,7 @@ stderr:
 ```
 $ sirene -v svg diagram.mmd -o diagram.svg
 [     0.0ms] DEBUG sirene: sirene 0.6.0 (linux, x86_64): ...
-[     0.1ms] DEBUG sirene: rendering 1 file(s)
+[     0.1ms] INFO  sirene: rendering 1 file(s)
 [     0.1ms] DEBUG sirene: reading diagram.mmd
 [     0.2ms] DEBUG sirene: read diagram.mmd: 23 bytes
 [     0.4ms] DEBUG sirene_core::flowchart: parsed 23 bytes, 2 lines; 0 syntax diagnostics
@@ -308,7 +331,7 @@ $ sirene -v svg diagram.mmd -o diagram.svg
 [     0.8ms] DEBUG sirene_core::scene::paint: drew a 65x145 scene of 6 elements
 [     0.9ms] DEBUG sirene: rendered 731 bytes in 327.9µs
 [     0.9ms] DEBUG sirene: writing diagram.svg
-[     1.0ms] DEBUG sirene: exit with success
+[     1.0ms] INFO  sirene: exit with success
 ```
 
 Repeat the flag (`-vv`) for trace logging. For GUI launches and scripts, logging can also be

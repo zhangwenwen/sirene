@@ -60,8 +60,16 @@ impl Out {
         ));
     }
 
-    fn error(&mut self, e: &Error) {
-        self.diagnostic(None, None, "error", &e.report());
+    /// An input that was not read: `error: MESSAGE` as text, where the message names it.
+    fn error(&mut self, path: &Path, message: &str) {
+        let stdin = path.as_os_str() == "-";
+        let name = if stdin {
+            "<stdin>".into()
+        } else {
+            path.display().to_string()
+        };
+        let file = self.json.is_some().then_some(name.as_str());
+        self.diagnostic(file, None, "error", message);
     }
 
     /// Writes the JSON array to stdout, when collecting one.
@@ -230,21 +238,19 @@ pub fn check(out: &mut Out, path: &Path, as_markdown: bool) -> bool {
     }
     if path.is_dir() {
         if let Err(e) = std::fs::read_dir(path) {
-            out.error(&Error::with_source(
-                format!("cannot read {}", path.display()),
-                e,
-            ));
+            let e = Error::with_source(format!("cannot read {}", path.display()), e);
+            out.error(path, &e.report());
             return false;
         }
         let scanned = crate::scan(path, path, "mmd");
         for error in &scanned.errors {
-            out.error(error);
+            out.error(path, &error.report());
         }
         if scanned.found.is_empty() {
             if scanned.errors.is_empty() {
                 let message = crate::no_diagrams(path);
                 let message = message.strip_prefix("error: ").unwrap_or(&message);
-                out.diagnostic(None, None, "error", message);
+                out.error(path, message);
             }
             return false;
         }
@@ -266,7 +272,7 @@ fn check_markdown(out: &mut Out, path: &Path) -> bool {
     let (name, src) = match crate::read(Some(path.to_path_buf())) {
         Ok(read) => read,
         Err(e) => {
-            out.error(&e);
+            out.error(path, &e.report());
             return false;
         }
     };
@@ -296,7 +302,7 @@ fn check_source(out: &mut Out, path: Option<&Path>) -> bool {
             !report_source_to(out, &name, &src, &lowered)
         }
         Err(e) => {
-            out.error(&e);
+            out.error(path.unwrap_or(Path::new("-")), &e.report());
             false
         }
     }
@@ -499,7 +505,7 @@ pub fn print_ascii(md: &Path, charset: Charset, width: Option<usize>) -> crate::
         if i > 0 {
             out.push('\n');
         }
-        match lowered.ascii(&Options { charset }) {
+        match lowered.ascii(&Options::new(charset)) {
             Ok(drawing) => {
                 let block_name = format!("{name} block {n}");
                 ok &= !crate::too_wide(&block_name, &drawing, width);
@@ -757,10 +763,10 @@ mod tests {
             ),
         ] {
             let link = Some("![diagram 1](a-1.svg)".to_owned());
-            let blocks = markdown::mermaid_blocks(src);
+            let blocks = markdown::diagram_blocks(src);
             let once = with_links(src, &[(blocks[0].clone(), link.clone())]);
             assert_eq!(once, expected);
-            let blocks = markdown::mermaid_blocks(&once);
+            let blocks = markdown::diagram_blocks(&once);
             assert_eq!(with_links(&once, &[(blocks[0].clone(), link)]), once);
         }
     }
@@ -769,7 +775,7 @@ mod tests {
     fn links_renumber_and_indent() {
         // A block that moved from 1 to 2 gets its link replaced, not a second one.
         let src = "```mermaid\npie\n```\n```mermaid\ngraph TD\n```\n![diagram 1](a-1.svg)\nb\n";
-        let blocks = markdown::mermaid_blocks(src);
+        let blocks = markdown::diagram_blocks(src);
         let lines = vec![
             (blocks[0].clone(), Some("![diagram 1](a-1.svg)".to_owned())),
             (blocks[1].clone(), Some("![diagram 2](a-2.svg)".to_owned())),
@@ -780,14 +786,14 @@ mod tests {
         );
         // A fence in a list item keeps the link inside it.
         let src = "- item\n\n  ```mermaid\n  pie\n  ```\n";
-        let blocks = markdown::mermaid_blocks(src);
+        let blocks = markdown::diagram_blocks(src);
         let lines = vec![(blocks[0].clone(), Some("![diagram 1](a-1.svg)".to_owned()))];
         let once = with_links(src, &lines);
         assert_eq!(once, format!("{src}  ![diagram 1](a-1.svg)\n"));
         assert_eq!(with_links(&once, &lines), once);
         // A fence in a blockquote's list item keeps the link in both.
         let src = "> 1. x\n>    ```mermaid\n>    pie\n>    ```\n";
-        let blocks = markdown::mermaid_blocks(src);
+        let blocks = markdown::diagram_blocks(src);
         let lines = vec![(blocks[0].clone(), Some("![diagram 1](a-1.svg)".to_owned()))];
         let once = with_links(src, &lines);
         assert_eq!(once, format!("{src}>    ![diagram 1](a-1.svg)\n"));
@@ -797,7 +803,7 @@ mod tests {
     #[test]
     fn links_follow_blocks_once() {
         let src = "a\n```mermaid\ngraph TD\n```\nb\n```mermaid\npie\n```\n";
-        let blocks = markdown::mermaid_blocks(src);
+        let blocks = markdown::diagram_blocks(src);
         let lines = vec![
             (blocks[0].clone(), Some("![diagram 1](a-1.svg)".to_owned())),
             (blocks[1].clone(), None),
@@ -808,24 +814,24 @@ mod tests {
             "a\n```mermaid\ngraph TD\n```\n![diagram 1](a-1.svg)\nb\n```mermaid\npie\n```\n"
         );
         // Again: already linked.
-        let blocks = markdown::mermaid_blocks(&once);
+        let blocks = markdown::diagram_blocks(&once);
         let lines = vec![(blocks[0].clone(), Some("![diagram 1](a-1.svg)".to_owned()))];
         assert_eq!(with_links(&once, &lines), once);
         // A block closed at the very end without a newline, and an unclosed one.
         let src = "```mermaid\ngraph TD\n```";
-        let blocks = markdown::mermaid_blocks(src);
+        let blocks = markdown::diagram_blocks(src);
         let lines = vec![(blocks[0].clone(), Some("![d](x.svg)".to_owned()))];
         assert_eq!(
             with_links(src, &lines),
             "```mermaid\ngraph TD\n```\n![d](x.svg)\n"
         );
         let src = "```mermaid\ngraph TD\n";
-        let blocks = markdown::mermaid_blocks(src);
+        let blocks = markdown::diagram_blocks(src);
         let lines = vec![(blocks[0].clone(), Some("![d](x.svg)".to_owned()))];
         assert_eq!(with_links(src, &lines), src);
         // CRLF lines stay CRLF.
         let src = "```mermaid\r\ngraph TD\r\n```\r\nb\r\n";
-        let blocks = markdown::mermaid_blocks(src);
+        let blocks = markdown::diagram_blocks(src);
         let lines = vec![(blocks[0].clone(), Some("![d](x.svg)".to_owned()))];
         assert_eq!(
             with_links(src, &lines),

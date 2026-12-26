@@ -139,25 +139,17 @@ impl Viewer {
             cx.propagate();
             return;
         }
-        let mut items: Vec<Item> =
-            match (self.doc.sequence(), self.doc.mindmap(), self.doc.timeline()) {
-                (Some(seq), _, _) => (seq.participants.iter().map(|p| Item::Node(p.id.clone())))
-                    .chain((0..seq.messages().count()).map(Item::Edge))
-                    .collect(),
-                (_, Some(map), _) => (0..map.nodes.len())
-                    .map(|i| Item::Node(i.to_string()))
-                    .collect(),
-                (_, _, Some(t)) => (0..t.periods().count())
-                    .map(|i| Item::Node(i.to_string()))
-                    .chain((0..t.periods().map(|(_, p)| p.events.len()).sum()).map(Item::Edge))
-                    .collect(),
-                (None, None, None) => {
-                    let chart = &self.doc.chart;
-                    (chart.nodes.iter().map(|n| Item::Node(n.id.clone())))
-                        .chain((0..chart.edges.len()).map(Item::Edge))
-                        .collect()
-                }
-            };
+        // Sequence diagrams, mindmaps, timelines, and lists of items have their own items
+        // (WYSIWY-21, WYSIWY-26..28).
+        let mut items = match self.scene_items() {
+            Some(scene) => scene.all(),
+            None => {
+                let chart = &self.doc.chart;
+                (chart.nodes.iter().map(|n| Item::Node(n.id.clone())))
+                    .chain((0..chart.edges.len()).map(Item::Edge))
+                    .collect()
+            }
+        };
         if self.focused_group() || self.simple_view() {
             let scene = self.scene(window);
             let visible: std::collections::HashSet<_> =
@@ -174,16 +166,23 @@ impl Viewer {
             cx.propagate();
             return;
         }
-        let n = self.doc.chart.nodes.len();
+        let nodes = match self.scene_items() {
+            Some(scene) => scene.nodes(),
+            None => (self.doc.chart.nodes.iter())
+                .map(|n| Item::Node(n.id.clone()))
+                .collect(),
+        };
+        let n = nodes.len();
         if n == 0 {
             return;
         }
+        // A node's scene owner numbers it among `nodes`.
         let current = self
-            .selection
-            .iter()
+            .owners(&self.selection)
+            .into_iter()
             .rev()
-            .find_map(|i| match self.owner(i) {
-                Some(Owner::Node(k)) => Some(k),
+            .find_map(|o| match o {
+                Owner::Node(k) => Some(k),
                 _ => None,
             });
         let next = match current {
@@ -203,7 +202,9 @@ impl Viewer {
         } else {
             next
         };
-        let item = Item::Node(self.doc.chart.nodes[next].id.clone());
+        let Some(item) = nodes.into_iter().nth(next) else {
+            return;
+        };
         self.select(vec![item.clone()], cx);
         self.reveal(&item, window, cx);
     }

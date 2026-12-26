@@ -37,7 +37,8 @@ spacing, and statement order are kept, and secondary-z undoes it.
 - Select: click a node or edge; shift-click adds or removes. Escape or a click on empty space
   clears the selection. Selecting one item highlights its source.
 - Rename: double-click an item, or press enter with one selected, to edit its label in place.
-  `<br>` is a line break. Enter applies, escape cancels. An empty edge label removes it.
+  `<br>` is a line break. Enter applies, escape cancels; enter on an unchanged label changes
+  nothing. An empty edge label removes it.
 - Add: secondary-shift-n adds a node labeled `New node`, linked from the selected node when
   there is one, and opens its label. Double-click empty space to add a node there.
 - Shape bar: in a flowchart, the buttons at the top left of the drawing add a node of that
@@ -50,6 +51,26 @@ spacing, and statement order are kept, and secondary-z undoes it.
 
 New nodes get the first unused id of `A` to `Z`, then `n1`, `n2`, ..., and are appended at the
 end of the document (or of the subgraph they were added in).
+
+## Diagrams other than flowcharts
+
+Flowcharts take every edit on this page. These take some of them:
+
+| Diagram | Edits on the drawing |
+|---|---|
+| [Sequence](sequence.md) | add, rename, move, and delete participants and messages; set message arrows |
+| [State](state.md) | add, rename, connect, and delete states and transitions; drag a state into a composite state |
+| [Class](class.md) | add, rename, connect, and delete classes and relations; set relation kinds; add and remove members |
+| [ER](er.md) | add, rename, connect, and delete entities and relationships; set cardinalities |
+| [Requirement](requirement.md) | add, rename, connect, and delete requirements, elements, and relationships; set relationship types |
+| [Mindmap](mindmap.md) | add, rename, and delete nodes |
+| [Timeline](timeline.md) | add, rename, and delete time periods and events |
+| [Pie](pie.md), [quadrant](quadrant.md), [journey](journey.md), [gantt](gantt.md), [kanban](kanban.md), [packet](packet.md) | add, rename, and delete slices, points, tasks, cards and columns, or fields |
+| [DOT](dot.md) | add, rename, connect, and delete nodes and edges |
+| [PlantUML](plantuml.md) use case, component, and deployment | add, rename, connect, and delete elements and links |
+
+The others are edited in the source pane, with the drawing following. An edit a diagram does not
+take is disabled in the menus, with the reason.
 
 ## The right-click menu
 
@@ -117,7 +138,8 @@ If the window was already full screen, it stays full screen when you return.
   The point under the pointer stays fixed. No modifier key is required.
 - Secondary-scroll zooms. Secondary-= and secondary-- zoom in and out, secondary-0 is 100%,
   secondary-9 fits the window, secondary-8 fits the selection.
-- Tab and shift-tab step through the nodes in source order.
+- Tab and shift-tab step through the nodes in source order: participants, mindmap nodes,
+  timeline periods, and chart items too.
 - A drawing larger than the window is zoomed to fit when it is first shown.
 
 ### Canvas tools
@@ -162,8 +184,9 @@ projects with the optional `extras` field.
 - The window title says `(edited)` while there are unsaved changes, and closing or quitting asks
   whether to save them.
 - A file changed on disk is reloaded when there are no unsaved edits. Otherwise the status bar
-  says so; Reload (secondary-r) asks before discarding the edits, and Save asks before
-  overwriting the newer file.
+  says so until the file goes back to the saved text; Reload (secondary-r) asks before
+  discarding the edits, and Save asks before overwriting the newer file. Untitled documents
+  have nothing to reload.
 - File > Open Recent lists the last 10 files.
 
 ## Create a workspace or project

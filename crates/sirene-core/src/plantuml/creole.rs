@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use rowan::TextRange;
 
-use crate::decor::Run;
+use crate::decor::{self, Marker, Run};
 use crate::diagnostic::Diagnostic;
 use crate::flowchart::{Delim, Flowchart, Label, Span};
 use crate::syntax::SyntaxNode;
@@ -92,10 +92,11 @@ pub(crate) fn latex_tags(line: &str) -> Vec<Range<usize>> {
 /// `,` written in a formula is not a statement's.
 pub(crate) fn find_outside(s: &str, pat: &str) -> Option<usize> {
     let tags = latex_tags(s);
+    let mut tag = 0;
     let mut from = 0;
-    while let Some(i) = s[from..].find(pat) {
+    while let Some(i) = s.get(from..)?.find(pat) {
         let at = from + i;
-        match tags.iter().find(|r| r.contains(&at)) {
+        match formula_at(&tags, &mut tag, at) {
             Some(r) => from = r.end,
             None => return Some(at),
         }
@@ -103,17 +104,29 @@ pub(crate) fn find_outside(s: &str, pat: &str) -> Option<usize> {
     None
 }
 
-/// `s` split at each `sep` outside a formula.
-pub(crate) fn split_outside(s: &str, sep: char) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = s;
-    let mut buf = [0; 4];
-    let sep = sep.encode_utf8(&mut buf);
-    while let Some(i) = find_outside(rest, sep) {
-        out.push(&rest[..i]);
-        rest = &rest[i + sep.len()..];
+/// The formula of `tags` (in order) that holds offset `at`. `next` is the first formula that may
+/// still hold it; offsets only move forward, so a walk over a line reads each formula once.
+fn formula_at(tags: &[Range<usize>], next: &mut usize, at: usize) -> Option<Range<usize>> {
+    while tags.get(*next).is_some_and(|r| r.end <= at) {
+        *next += 1;
     }
-    out.push(rest);
+    tags.get(*next).filter(|r| r.contains(&at)).cloned()
+}
+
+/// `s` split at each `sep` outside a formula, in time linear in `s`.
+pub(crate) fn split_outside(s: &str, sep: char) -> Vec<&str> {
+    let tags = latex_tags(s);
+    let mut tag = 0;
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, _) in s.match_indices(sep) {
+        if formula_at(&tags, &mut tag, i).is_some() {
+            continue;
+        }
+        out.push(&s[start..i]);
+        start = i + sep.len_utf8();
+    }
+    out.push(&s[start..]);
     out
 }
 
@@ -139,6 +152,7 @@ pub(crate) fn styled(line: &str, bold_all: bool) -> Vec<Run> {
     for piece in runs(line) {
         let len = piece.text.len();
         if piece.math {
+            state.icon = None;
             out.push(Run {
                 span: piece,
                 color: state.color.clone(),
@@ -149,19 +163,163 @@ pub(crate) fn styled(line: &str, bold_all: bool) -> Vec<Run> {
         }
         at += len;
     }
+    // A line with nothing but an icon shows the icon's name.
+    if let Some(name) = state.icon.take()
+        && out.iter().all(|r| r.span.text.trim().is_empty())
+    {
+        state.push(&mut name.to_owned(), &mut out);
+    }
     out
 }
 
-/// `line` of a PlantUML label as spans: [`styled`] with the bold and italic kept, which are what
-/// a label's spans carry. Underline, strike, monospace, color, size, and background are read and
-/// dropped, so their markers do not show in the text. A line with no marker is one plain span.
+/// What an icon tag stands for.
+enum Icon<'a> {
+    /// `<:1f600:>` or `<U+2713>`: a character.
+    Char(char),
+    /// `<&key>`, `<$sprite>`, `<:smile:>`, or `<img:file.png>`, by the name in it: not drawn.
+    Named(&'a str),
+}
+
+/// The icon tag at the start of `rest`, with its length. `before` is the character before it:
+/// `Vec<&str>` holds no icon.
+fn icon(rest: &str, before: Option<char>) -> Option<(usize, Icon<'_>)> {
+    let body = rest.strip_prefix('<')?;
+    let kind = body.chars().next()?;
+    let character = |hex: &str| {
+        let c = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+        (!c.is_control()).then_some(c)
+    };
+    if let Some(code) = body.strip_prefix("U+").or_else(|| body.strip_prefix("u+")) {
+        let n = code.char_indices().take(8).find(|&(_, c)| c == '>')?.0;
+        return Some((n + 4, Icon::Char(character(&code[..n])?)));
+    }
+    let image = body
+        .get(..4)
+        .is_some_and(|t| t.eq_ignore_ascii_case("img:") || t.eq_ignore_ascii_case("img "));
+    if !image && (!matches!(kind, '&' | '$' | ':') || before.is_some_and(char::is_alphanumeric)) {
+        return None;
+    }
+    let close = body
+        .char_indices()
+        .take(if image { MAX_IMAGE } else { MAX_TAG })
+        .find_map(|(i, c)| (c == '>').then_some(i))?;
+    let n = close + 2;
+    if image {
+        return Some((n, Icon::Named("image")));
+    }
+    let inner = &body[1..close];
+    let end = inner
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-')))
+        .unwrap_or(inner.len());
+    let (name, after) = inner.split_at(end);
+    if name.is_empty() {
+        return None;
+    }
+    if kind == ':' {
+        // An emoji by its code point or its name.
+        if after != ":" {
+            return None;
+        }
+        let ch = (name.len() >= 4).then(|| character(name)).flatten();
+        return Some((n, ch.map_or(Icon::Named(name), Icon::Char)));
+    }
+    // A scale or a color may follow the name: `<$x*0.5>`, `<$x{scale=2}>`, `<$x,color=red>`.
+    let options = after.is_empty() || after.starts_with(['*', '{', ',', ' ']);
+    options.then_some((n, Icon::Named(name)))
+}
+
+/// Where the first icon of `text` that is not drawn is, `'` comments left out.
+pub(crate) fn first_icon(text: &str) -> Option<Range<usize>> {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        if !line.trim_start().starts_with('\'') {
+            for (i, _) in line.match_indices('<') {
+                let before = line[..i].chars().next_back();
+                if let Some((n, Icon::Named(_))) = icon(&line[i..], before) {
+                    return Some(start + i..start + i + n);
+                }
+            }
+        }
+        start += line.len();
+    }
+    None
+}
+
+/// `line` of a PlantUML label as spans: [`styled`] with the bold, italic, and color kept, which
+/// are what a label's spans carry. Underline, strike, monospace, size, and background are read
+/// and dropped, so their markers do not show in the text. A line with no marker is one plain
+/// span.
 pub(crate) fn label_spans(line: &str) -> Vec<Span> {
-    let spans: Vec<Span> = styled(line, false).into_iter().map(|r| r.span).collect();
+    spans(line, false)
+}
+
+fn spans(line: &str, bold_all: bool) -> Vec<Span> {
+    let spans: Vec<Span> = styled(line, bold_all)
+        .into_iter()
+        .map(|r| Span {
+            color: r.color.and_then(|c| super::lines::color_of(&c)),
+            ..r.span
+        })
+        .collect();
     if spans.is_empty() {
         vec![Span::plain(line)]
     } else {
         spans
     }
+}
+
+/// Whether [`label_spans`] reads `line` as more than its text.
+pub(crate) fn styles(line: &str) -> bool {
+    !matches!(label_spans(line).as_slice(), [s] if *s == Span::plain(line))
+}
+
+/// Whether `line` is a list item: `* text` or `# text`.
+pub(crate) fn listed(line: &str) -> bool {
+    decor::marker(line.trim(), &mut Vec::new()).0 != Marker::None
+}
+
+/// The lines of a PlantUML label or note as spans (PCREO-4): a list item starts with a bullet or
+/// its number, `= text` is a bold heading, and the cells of a table row `|a|b|` are set apart by
+/// bars. A rule (`----`) is kept as written.
+pub(crate) fn block(lines: impl IntoIterator<Item = String>) -> Vec<Vec<Span>> {
+    let mut numbers = Vec::new();
+    lines
+        .into_iter()
+        .map(|line| {
+            let (marker, item) = decor::marker(line.trim(), &mut numbers);
+            if marker != Marker::None {
+                let mut out = vec![Span::plain(marker.prefix("\u{2022}"))];
+                out.extend(label_spans(item));
+                return out;
+            }
+            if decor::rule(line.trim()).is_some() {
+                return vec![Span::plain(line)];
+            }
+            if let (text, true) = decor::heading(line.trim()) {
+                return spans(text, true);
+            }
+            match line.trim() {
+                row if row.len() > 2 && row.starts_with('|') && row.ends_with('|') => table(row),
+                _ => label_spans(&line),
+            }
+        })
+        .collect()
+}
+
+/// The row of a table as one line.
+fn table(row: &str) -> Vec<Span> {
+    let mut out = Vec::new();
+    for (i, cell) in decor::table_row(row)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            out.push(Span::plain(" | "));
+        }
+        out.extend(cell.into_iter().map(|r| r.span));
+    }
+    out
 }
 
 /// The style in force while a line is read.
@@ -175,7 +333,12 @@ struct State {
     color: Option<String>,
     size: Option<u32>,
     back: Option<String>,
+    /// The name of the last icon left out.
+    icon: Option<String>,
 }
+
+/// The longest `<img:...>` tag, in characters.
+const MAX_IMAGE: usize = 1024;
 
 /// The largest `<size:N>`, in pixels.
 const MAX_SIZE: u32 = 200;
@@ -200,6 +363,23 @@ impl State {
             } else {
                 text[..i].chars().next_back()
             };
+            match icon(rest, before) {
+                Some((n, Icon::Char(c))) => {
+                    buf.push(c);
+                    i += n;
+                    continue;
+                }
+                Some((n, Icon::Named(name))) => {
+                    self.icon = Some(name.to_owned());
+                    i += n;
+                    // One space is enough where the icon was.
+                    if buf.ends_with(' ') || (buf.is_empty() && out.is_empty()) {
+                        i += usize::from(tail[i..].starts_with(' ') && i < text.len());
+                    }
+                    continue;
+                }
+                None => {}
+            }
             match self.marker(rest, before, bold_all) {
                 Some((n, change)) => {
                     self.push(&mut buf, out);
@@ -218,15 +398,19 @@ impl State {
 
     /// The marker `rest` starts with, its length and what it changes.
     fn marker(&self, rest: &str, before: Option<char>, bold_all: bool) -> Option<(usize, Change)> {
-        let lower = rest
-            .get(..rest.len().min(8))
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
+        // The longest tag is 8 bytes; cut at a char boundary so text after it may be any script.
+        let mut n = rest.len().min(8);
+        while !rest.is_char_boundary(n) {
+            n -= 1;
+        }
+        let lower = rest.get(..n).unwrap_or_default().to_ascii_lowercase();
         let tag = |t: &str| lower.starts_with(t).then_some(t.len());
-        if rest.starts_with("**") {
+        // An opener has a closer later.
+        let closes = |pair: &str| rest[2..].contains(pair);
+        if rest.starts_with("**") && (self.bold || closes("**")) {
             return Some((2, Change::Bold(!self.bold)));
         }
-        if rest.starts_with("//") && before != Some(':') {
+        if rest.starts_with("//") && before != Some(':') && (self.italic || closes("//")) {
             return Some((2, Change::Italic(!self.italic)));
         }
         for pair in PAIRS {
@@ -288,11 +472,12 @@ impl State {
         if let Some(n) = tag("</back>") {
             return Some((n, Change::Back(None)));
         }
-        // `<color:red>`, `<size:14>`, `<back:#ff0>`: the tag, a colon, the value, a `>`. The value
-        // is short, so only so far is searched, and a line of unclosed tags stays linear.
+        // `<color:red>`, `<size:14>`, `<back:#ff0>`: the tag, a colon or a space, the value, a
+        // `>`. The value is short, so only so far is searched, and a line of unclosed tags stays
+        // linear.
         for name in ["color", "size", "back"] {
             let open = format!("<{name}:");
-            if !lower.starts_with(&open) {
+            if lower.replacen(' ', ":", 1).get(..open.len()) != Some(open.as_str()) {
                 continue;
             }
             let close = rest
@@ -661,6 +846,22 @@ mod tests {
     }
 
     #[test]
+    fn tags_before_non_ascii_text_are_read() {
+        let text = |line: &str| -> String {
+            styled(line, false)
+                .iter()
+                .map(|r| r.span.text.as_str())
+                .collect()
+        };
+        // Byte 8 of the rest falls inside a multi-byte character after each tag.
+        let r = styled("<b>日本語</b> and <i>ok</i>", false);
+        assert_eq!(text("<b>日本語</b> and <i>ok</i>"), "日本語 and ok");
+        assert!(r[0].span.bold && r[0].span.text == "日本語");
+        assert_eq!(text("<u>é😀x</u>"), "é😀x");
+        assert_eq!(text("x</b>é😀"), "xé😀");
+    }
+
+    #[test]
     fn statement_punctuation_in_a_formula_is_not_the_statements() {
         assert_eq!(find_outside("a -> b", "->"), Some(2));
         assert_eq!(find_outside("<math>a->b</math> -> c", "->"), Some(18));
@@ -672,6 +873,24 @@ mod tests {
             ["a", " <math>f(x,y)</math>", " b"]
         );
         assert_eq!(split_outside("", ','), [""]);
+        assert_eq!(
+            split_outside("<latex>a,b</latex>,<math>,</math>,,<math>c,", ','),
+            ["<latex>a,b</latex>", "<math>,</math>", "", "<math>c", ""]
+        );
+        // A formula's body runs to the first closing tag.
+        assert_eq!(
+            split_outside("<math>x, y <math>a,b</math>,c", ','),
+            ["<math>x, y <math>a,b</math>", "c"]
+        );
+        // One pass over a long line.
+        let long = vec!["a"; 200_000].join(",");
+        let start = std::time::Instant::now();
+        assert_eq!(split_outside(&long, ',').len(), 200_000);
+        assert_eq!(
+            find_outside(&long.replace(',', "<math>,</math>"), ","),
+            None
+        );
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
         // A caption's `:` is outside the formula.
         let (head, caption) = super::super::lines::caption("x : <latex>a: b</latex>");
         assert_eq!(

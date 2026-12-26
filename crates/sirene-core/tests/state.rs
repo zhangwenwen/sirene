@@ -60,9 +60,7 @@ fn snapshots() {
             out.push_str(
                 &lowered
                     .diagram
-                    .ascii(&Options {
-                        charset: Charset::Unicode,
-                    })
+                    .ascii(&Options::new(Charset::Unicode))
                     .unwrap(),
             );
             insta::assert_snapshot!(format!("{dir}__{name}"), out, &src);
@@ -77,13 +75,7 @@ fn snapshots() {
 fn ascii_charset_snapshots() {
     for (name, src) in fixtures("valid") {
         let chart = diagram::lower(&src).diagram.into_graph();
-        let out = ascii::render(
-            &chart,
-            &Options {
-                charset: Charset::Ascii,
-            },
-        )
-        .unwrap();
+        let out = ascii::render(&chart, &Options::new(Charset::Ascii)).unwrap();
         insta::assert_snapshot!(format!("ascii__{name}"), out, &src);
     }
 }
@@ -260,13 +252,7 @@ fn notes_on_composite_states() {
         width(&c) > width(&chart(src)) + 40.0,
         "the note widens what C owns"
     );
-    let text = ascii::render(
-        &c,
-        &Options {
-            charset: Charset::Unicode,
-        },
-    )
-    .unwrap();
+    let text = ascii::render(&c, &Options::new(Charset::Unicode)).unwrap();
     assert!(text.contains("beside"), "{text}");
 }
 
@@ -363,6 +349,11 @@ fn unsupported_is_a_warning() {
         .diagram
         .into_graph();
     assert!(c.edges.is_empty());
+
+    // `[*]` is shown as written.
+    let w = warnings("stateDiagram-v2\n  state A {\n    [*] --> A\n  }\n");
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].ends_with("ignoring `[*] --> A`"), "{w:?}");
 
     let src =
         "stateDiagram-v2\n  state A {\n    a1 --> a2\n  }\n  A --> a1\n  a2 --> A\n  A --> B\n";

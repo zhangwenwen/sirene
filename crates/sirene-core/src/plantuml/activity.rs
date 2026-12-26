@@ -143,13 +143,129 @@ struct Lower {
     last: Option<String>,
     /// Whether the `MAX_EDGES` error was reported.
     capped: bool,
+    /// How many blocks deep the skipped text of a block past `MAX_DEPTH` is; 0 outside one.
+    skip: usize,
+    /// Whether the `MAX_DEPTH` error was reported.
+    deep: bool,
+}
+
+/// Whether a line opens (`Some(true)`) or closes (`Some(false)`) a block, as `statement`
+/// reads it.
+fn nesting(line: &Line) -> Option<bool> {
+    if line.text == "}" {
+        return Some(false);
+    }
+    let s = line.squeezed();
+    if matches!(
+        s.as_str(),
+        "endif" | "end if" | "endswitch" | "end switch" | "end group" | "endgroup" | "end split"
+    ) || [
+        "end fork",
+        "end merge",
+        "endwhile",
+        "end while",
+        "repeat while",
+        "repeatwhile",
+    ]
+    .iter()
+    .any(|c| s.starts_with(c))
+    {
+        return Some(false);
+    }
+    if matches!(s.as_str(), "fork" | "split") {
+        return Some(true);
+    }
+    match line.word().as_str() {
+        "if" | "switch" | "while" => parens(line.after_word()).map(|_| true),
+        "repeat" | "partition" | "group" | "package" | "rectangle" | "card" | "folder"
+        | "frame" => Some(true),
+        _ => None,
+    }
+}
+
+/// Reads past the rest of a skipped statement that runs over several lines: an action to its
+/// closing `;` (or other end), or a note block to `end note`.
+fn skip_rest(line: &Line, cursor: &mut Cursor) {
+    let t = line.text.as_str();
+    let w = line.word();
+    let body = match w.as_str() {
+        "repeat" | "backward" => line.after_word(),
+        _ => t,
+    };
+    let action = body.starts_with(':') || (body.starts_with('#') && body.contains(':'));
+    if action {
+        let Some(colon) = body.find(':') else {
+            return;
+        };
+        if action_end(&body[colon + 1..]).is_some() {
+            return;
+        }
+        while let Some(next) = cursor.next() {
+            if action_end(&next.text).is_some() {
+                return;
+            }
+        }
+    } else if matches!(w.as_str(), "note" | "floating") && !t.contains(':') {
+        cursor.until(&["end note", "endnote"]);
+    }
+}
+
+/// A test or loop without the `#color:` before it, and that color. `#color:text;` is an action,
+/// not one of these.
+fn uncolored(line: Line) -> (Line, Option<(String, TextRange)>) {
+    let t = line.text.as_str();
+    let Some((color, rest)) = t.split_once(':').filter(|_| t.starts_with('#')) else {
+        return (line, None);
+    };
+    let rest = rest.trim_start();
+    let after = rest[lines::word(rest).len()..].trim_start();
+    let test = |s: &str| parens(s).is_some() && action_end(rest).is_none();
+    let statement = match lines::word(rest).to_ascii_lowercase().as_str() {
+        "if" | "elseif" | "switch" | "while" => test(after),
+        "repeat" => {
+            after.is_empty()
+                || after.starts_with([':', '#'])
+                || keyword(after, "while").is_some_and(test)
+        }
+        _ => false,
+    };
+    if !statement {
+        return (line, None);
+    }
+    let color = (color.to_owned(), line.range_of(color));
+    let rest = Line {
+        text: rest.to_owned(),
+        range: line.range_of(rest),
+    };
+    (rest, Some(color))
 }
 
 pub(crate) fn lower(root: &SyntaxNode) -> (Flowchart, Vec<Diagnostic>) {
     let mut l = Lower::new();
     let mut cursor = Cursor::new(lines::read(root));
     while let Some(line) = cursor.next() {
+        let (line, color) = uncolored(line);
+        // A block past `MAX_DEPTH` is not read, through its matching closer.
+        if l.skip > 0 {
+            match nesting(&line) {
+                Some(true) => l.skip += 1,
+                Some(false) => l.skip -= 1,
+                None => {}
+            }
+            skip_rest(&line, &mut cursor);
+            continue;
+        }
+        if l.stack.len() >= MAX_DEPTH && nesting(&line) == Some(true) {
+            l.too_deep(line.range);
+            l.skip = 1;
+            skip_rest(&line, &mut cursor);
+            continue;
+        }
+        let made = l.chart.nodes.len();
         l.statement(&line, &mut cursor);
+        if let Some((color, at)) = color {
+            l.fill(made, &color, at);
+        }
         // The rest of an older-syntax diagram would only add errors after the first one.
         if line.text.starts_with("(*)") {
             break;
@@ -249,6 +365,15 @@ impl Lower {
             lanes: HashMap::new(),
             last: None,
             capped: false,
+            skip: 0,
+            deep: false,
+        }
+    }
+
+    /// Reports the `MAX_DEPTH` error, once per diagram.
+    fn too_deep(&mut self, range: TextRange) {
+        if !std::mem::replace(&mut self.deep, true) {
+            self.error(range, crate::lines::too_deep("blocks", MAX_DEPTH));
         }
     }
 
@@ -369,8 +494,9 @@ impl Lower {
     }
 
     fn push(&mut self, open: Open, range: TextRange) -> bool {
+        // `lower` skips deeper blocks before they get here; this is a backstop.
         if self.stack.len() >= MAX_DEPTH {
-            self.error(range, crate::lines::too_deep("blocks", MAX_DEPTH));
+            self.too_deep(range);
             return false;
         }
         self.stack.push(open);
@@ -409,12 +535,22 @@ impl Lower {
                 self.add(Shape::Circle, &lines::text(name.trim()), line.range);
                 return;
             }
-            // `(no) elseif (cond) then (yes)`: the label is on the edge to the new test.
+            // `(no) elseif (cond) then (yes)`: the label is on the edge to the new test, which
+            // may have a color: `(no) #pink:elseif`.
+            let (color, rest) = match rest.split_once(':') {
+                Some((c, rest)) if c.starts_with('#') => (Some(c), rest.trim_start()),
+                _ => (None, rest),
+            };
             let after = keyword(rest, "elseif")
                 .or_else(|| keyword(rest, "else").and_then(|r| keyword(r, "if")));
             if let Some(after) = after {
                 let label = Some(lines::text(name.trim()));
-                return self.else_if(line, after, label);
+                let made = self.chart.nodes.len();
+                self.else_if(line, after, label);
+                if let Some(c) = color {
+                    self.fill(made, c, line.range_of(c));
+                }
+                return;
             }
         }
         match squeezed.as_str() {
@@ -516,24 +652,17 @@ impl Lower {
             self.add(shape, &text, range)
         };
         if !color.is_empty() {
-            match lines::color(color) {
-                Some(c) => {
-                    let Some(node) = self.chart.nodes.last_mut() else {
-                        self.error(range, "cannot apply a color without an activity node");
-                        return None;
-                    };
-                    node.styles.push(Style {
-                        property: "fill".into(),
-                        value: c,
-                    });
-                }
-                None => self.warn(
-                    line.range_of(color),
-                    format!("unknown color `{color}`; drawing the default"),
-                ),
-            }
+            let made = self.chart.nodes.len() - 1;
+            self.fill(made, color, line.range_of(color));
         }
         Some(id)
+    }
+
+    /// Fills the node made `i`th, if it was made, with `color`, written at `at`.
+    fn fill(&mut self, i: usize, color: &str, at: TextRange) {
+        if let Some(node) = self.chart.nodes.get_mut(i) {
+            node.styles.extend(lines::fill(color, at, &mut self.d));
+        }
     }
 
     /// `-> text;` or `-[#color,dashed]->`: the label and style of the next edges.
@@ -582,14 +711,17 @@ impl Lower {
     /// `|Lane|`, `|#color|Lane|`: the following nodes go in that swimlane (PACT-7).
     fn lane(&mut self, line: &Line) {
         let inner = line.text.trim_matches('|');
-        let name = inner.rsplit('|').next().unwrap_or(inner).trim();
+        let (color, name) = match inner.rsplit_once('|') {
+            Some((color, name)) => (color.trim(), name.trim()),
+            None => ("", inner.trim()),
+        };
         if name.is_empty() {
             return self.error(line.range, "expected a swimlane name such as `|Lane|`");
         }
-        let name = match name.find(']') {
+        let (color, name) = match name.find(']') {
             // `|[#color]Lane|`
-            Some(i) if name.starts_with('[') => name[i + 1..].trim(),
-            _ => name,
+            Some(i) if name.starts_with('[') => (name[1..i].trim(), name[i + 1..].trim()),
+            _ => (color, name),
         };
         self.chart.lanes = true;
         let i = match self.lanes.get(name) {
@@ -597,6 +729,10 @@ impl Lower {
             None => {
                 let first = self.lanes.is_empty();
                 let i = self.subgraph(name, line.range);
+                if color.starts_with('#') {
+                    let fill = lines::fill(color, line.range_of(color), &mut self.d);
+                    self.chart.subgraphs[i].styles.extend(fill);
+                }
                 self.lanes.insert(name.to_owned(), i);
                 if first {
                     self.adopt_earlier(i);
@@ -654,17 +790,25 @@ impl Lower {
             Some(r) => (r.trim_end(), true),
             None => (rest, false),
         };
-        // A `#color` or `<<stereotype>>` after the name is not drawn.
-        let name = rest
-            .split(" #")
-            .next()
-            .unwrap_or(rest)
-            .split("<<")
-            .next()
-            .unwrap_or(rest)
-            .trim();
-        let name = lines::unquote(name);
-        let i = self.subgraph(name, line.range);
+        // A `#color` is before the name or after it; a `<<stereotype>>` is not drawn.
+        let (mut styles, rest) = lines::leading_color(line, rest, &mut self.d);
+        let quoted = rest.strip_prefix('"').and_then(|r| r.find('"'));
+        let end = match quoted {
+            Some(i) => i + 2,
+            None => [" #", "<<"]
+                .iter()
+                .filter_map(|p| rest.find(p))
+                .min()
+                .unwrap_or(rest.len()),
+        };
+        let (name, rest) = rest.split_at(end);
+        if styles.is_empty()
+            && let Some(c) = rest.split_whitespace().find(|p| p.starts_with('#'))
+        {
+            styles.extend(lines::fill(c, line.range_of(c), &mut self.d));
+        }
+        let i = self.subgraph(lines::unquote(name.trim()), line.range);
+        self.chart.subgraphs[i].styles = styles;
         let id = self.chart.subgraphs[i].id.clone();
         self.place(&id);
         // `partition Name` may put its `{` on the next line; `group` closes with `end group`.
@@ -1070,11 +1214,7 @@ impl Lower {
             "right" => (NoteSide::After, r[5..].trim_start()),
             _ => (NoteSide::After, r),
         };
-        // A `#color` after the side is not drawn.
-        let r = match r.strip_prefix('#') {
-            Some(c) => c[lines::word(c).len()..].trim_start(),
-            None => r,
-        };
+        let (styles, r) = lines::leading_color(line, r, &mut self.d);
         let (text, range) = match r.strip_prefix(':') {
             Some(text) => (lines::text(text.trim()), line.range),
             None => {
@@ -1096,6 +1236,7 @@ impl Lower {
             target,
             side,
             label: Label::plain(text),
+            styles,
             range,
         });
     }
@@ -1128,6 +1269,41 @@ mod tests {
                 None => format!("{}>{}", name(&e.from), name(&e.to)),
             })
             .collect()
+    }
+
+    #[test]
+    fn too_deep_block_is_skipped_to_its_closer() {
+        let n = MAX_DEPTH + 3;
+        let deep = crate::lines::too_deep("blocks", MAX_DEPTH);
+        for (open, middle, close) in [
+            ("if (x) then (y)", "else", "endif"),
+            ("while (x)", ":w;", "endwhile"),
+            ("fork", "fork again", "end fork"),
+            ("split", "split again", "end split"),
+            ("switch (x)", "case (a)", "endswitch"),
+            ("repeat", ":r;", "repeat while (x)"),
+            ("partition p {", ":c;", "}"),
+            ("group g", ":c;", "end group"),
+        ] {
+            let mut body = String::from("start\n");
+            for _ in 0..n {
+                body.push_str(&format!("{open}\n{middle}\n"));
+            }
+            // Closers inside a skipped action or note do not count.
+            body.push_str(":a\nendif\n}\nend group;\nnote left\nendwhile\nend note\n");
+            for _ in 0..n {
+                body.push_str(&format!("{close}\n"));
+            }
+            body.push_str(":after;\nstop");
+            let (c, d) = lower_src(&body);
+            assert_eq!(d, std::slice::from_ref(&deep), "{open}");
+            assert!(c.nodes.iter().any(|x| x.label.text == "after"), "{open}");
+            assert!(
+                !c.nodes
+                    .iter()
+                    .any(|x| x.label.text.starts_with('a') && x.label.text != "after")
+            );
+        }
     }
 
     #[test]

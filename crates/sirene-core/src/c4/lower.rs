@@ -195,7 +195,7 @@ fn is_rel(name: &str) -> bool {
 }
 
 fn label(s: &str) -> Label {
-    text::label(s, false)
+    text::label_with_icons(s)
 }
 
 impl Lowerer {
@@ -327,6 +327,7 @@ impl Lowerer {
             label: label(&c.get(params, "label").unwrap_or_else(|| alias.clone())),
             shape,
             sections: Vec::new(),
+            record: None,
             classes: Vec::new(),
             styles: Vec::new(),
             click: None,

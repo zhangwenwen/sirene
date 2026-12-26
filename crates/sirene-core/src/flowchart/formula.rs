@@ -11,7 +11,8 @@ use rowan::{TextRange, TextSize};
 use super::model::math_line;
 use super::{Delim, Span};
 use crate::diagnostic::Diagnostic;
-use crate::syntax::SyntaxToken;
+use crate::syntax::SyntaxKind::{MD_STRING, STRING, TEXT};
+use crate::syntax::{SyntaxNode, SyntaxToken};
 
 /// Whether `line` holds a formula in `delim`.
 pub fn has(line: &str, delim: Delim) -> bool {
@@ -114,18 +115,28 @@ pub(crate) fn body_of(text: &str, open: usize, close: usize) -> &str {
         .unwrap_or_default()
 }
 
-/// What is wrong with the formula run `text`: an error when it does not typeset, and without the
-/// `math` feature a warning, since it is drawn as its source.
+/// What is wrong with the formula run `text`: an error when it does not typeset, a warning when
+/// it has characters no math font draws (LMATH-5), and without the `math` feature a warning,
+/// since it is drawn as its source.
 #[cfg(feature = "math")]
 pub(crate) fn issue(delim: Delim, text: &str) -> Option<Issue> {
     let (open, close) = delim.lens(text);
     let src = delim.source(body_of(text, open, close));
-    let e = delim.flavor(text).typeset(&src, delim.style()).err()?;
-    Some(Issue {
-        message: e.message,
-        span: e.span,
-        warning: false,
-    })
+    match delim.flavor(text).typeset(&src, delim.style()) {
+        Err(e) => Some(Issue {
+            message: e.message,
+            span: e.span,
+            warning: false,
+        }),
+        Ok(formula) => {
+            let (span, message) = crate::equation::missing_glyphs(&src, &formula)?;
+            Some(Issue {
+                message,
+                span,
+                warning: true,
+            })
+        }
+    }
 }
 
 #[cfg(not(feature = "math"))]
@@ -257,11 +268,38 @@ pub(crate) fn check_label(
     label: &super::Label,
     fallback: TextRange,
 ) -> Vec<Diagnostic> {
-    if !label.has_formula() {
-        return Vec::new();
+    let mut out = token.map(icon_warnings).unwrap_or_default();
+    if label.has_formula() {
+        let lines: Vec<String> = label.text.split('\n').map(super::model::clean).collect();
+        out.extend(check_text(token, &lines, fallback, label.delim));
     }
-    let lines: Vec<String> = label.text.split('\n').map(super::model::clean).collect();
-    check_text(token, &lines, fallback, label.delim)
+    out
+}
+
+/// A warning for each icon in the labels (`TEXT`, `STRING`, and `MD_STRING` tokens) under `root`,
+/// for the kinds that do not check their labels one by one.
+pub(crate) fn icons_under(root: &SyntaxNode) -> Vec<Diagnostic> {
+    root.descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| matches!(t.kind(), TEXT | STRING | MD_STRING))
+        .flat_map(|t| icon_warnings(&t))
+        .collect()
+}
+
+/// A warning for each icon in a label, which the label leaves out.
+fn icon_warnings(token: &SyntaxToken) -> Vec<Diagnostic> {
+    let raw = token.text();
+    let start = token.text_range().start();
+    let at = |o: usize| start + TextSize::new(o as u32);
+    super::text::icons(raw)
+        .into_iter()
+        .map(|(r, _)| {
+            Diagnostic::warning(
+                TextRange::new(at(r.start), at(r.end)),
+                format!("icons are not drawn; ignoring `{}`", &raw[r]),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -278,6 +316,70 @@ mod tests {
 
     fn whole(raw: &str) -> TextRange {
         TextRange::new(0.into(), TextSize::new(raw.len() as u32))
+    }
+
+    #[test]
+    fn icons_are_warnings() {
+        let src = "flowchart LR\n  A[fa:fa-car Car] -->|fab:fa-git x| B\n";
+        let lowered = crate::diagram::lower(src);
+        let seen: Vec<_> = (lowered.diagnostics.iter())
+            .map(|d| (at(src, d), d.message.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "fa:fa-car".to_owned(),
+                    "icons are not drawn; ignoring `fa:fa-car`"
+                ),
+                (
+                    "fab:fa-git".to_owned(),
+                    "icons are not drawn; ignoring `fab:fa-git`"
+                ),
+            ]
+        );
+        assert!(!lowered.has_errors());
+    }
+
+    #[test]
+    fn icons_in_every_kind() {
+        for (src, drawn) in [
+            ("flowchart LR\n  A[fa:fa-car Go] --> B\n", false),
+            ("stateDiagram-v2\n  s1: fa:fa-car Go\n", false),
+            ("classDiagram\n  class A {\n    +fa:fa-car Go\n  }\n", false),
+            ("classDiagram\n  class A[\"fa:fa-car Go\"]\n", false),
+            ("classDiagram\n  A \"fa:fa-car Go\" --> \"1\" B\n", false),
+            (
+                "erDiagram\n  A[\"fa:fa-car Go\"] {\n    int id\n  }\n",
+                false,
+            ),
+            (
+                "erDiagram\n  A {\n    int id \"fa:fa-car Go\"\n  }\n",
+                false,
+            ),
+            (
+                "requirementDiagram\n  requirement r {\n    id: 1\n    text: \"fa:fa-car Go\"\n  }\n",
+                false,
+            ),
+            ("mindmap\n  root(fa:fa-car Go)\n", false),
+            ("kanban\n  todo[Todo]\n    a[fa:fa-car Go]\n", false),
+            (
+                "architecture-beta\n  service a(server)[\"fa:fa-car Go\"]\n",
+                false,
+            ),
+            ("C4Context\n  Person(a, \"fa:fa-car Go\")\n", true),
+            ("sequenceDiagram\n  A->>B: fa:fa-car Go\n", true),
+        ] {
+            let lowered = crate::diagram::lower(src);
+            assert!(!lowered.has_errors(), "{src}: {:?}", lowered.diagnostics);
+            let text = lowered.ascii(&crate::ascii::Options::default()).unwrap();
+            assert!(text.contains("Go"), "{src}\n{text}");
+            assert_eq!(text.contains("fa:fa-car"), drawn, "{src}\n{text}");
+            let warned = (lowered.diagnostics.iter())
+                .filter(|d| d.message.starts_with("icons are not drawn"))
+                .count();
+            assert_eq!(warned, usize::from(!drawn), "{src}");
+        }
     }
 
     #[test]
@@ -417,6 +519,45 @@ mod tests {
         // Text with no formula has nothing to report.
         assert!(check_text(None, &lines(&["plain"]), fallback, Delim::Dollar).is_empty());
         assert!(check_text(None, &lines(&["$$x$$"]), fallback, Delim::Dollar).is_empty());
+    }
+
+    /// LMATH-5: a character no math font draws is a warning on it, in every language with label
+    /// formulas; a formula that also fails to typeset has its error only.
+    #[cfg(feature = "math")]
+    #[test]
+    fn a_character_without_a_glyph_is_a_warning() {
+        use crate::diagnostic::Severity;
+        for (src, lang) in [
+            ("flowchart\nA[\"$$\\text{\u{4e2d}x\u{6587}}$$\"]\n", None),
+            (
+                "sequenceDiagram\nA->>B: $$\\text{\u{4e2d}x\u{6587}}$$\n",
+                None,
+            ),
+            (
+                "@startuml\nA -> B : <latex>\\text{\u{4e2d}x\u{6587}}</latex>\n@enduml\n",
+                None,
+            ),
+            ("@startlatex\n\\text{\u{4e2d}x\u{6587}}\n@endlatex\n", None),
+            (
+                "digraph { a [label=\"$$\\text{\u{4e2d}x\u{6587}}$$\"] }\n",
+                Some(crate::Lang::Dot),
+            ),
+        ] {
+            let d = crate::diagram::lower_as(src, lang).diagnostics;
+            let [d] = d.as_slice() else {
+                panic!("one diagnostic for {src:?}, got {d:?}");
+            };
+            assert_eq!(d.severity, Severity::Warning, "{src:?}");
+            assert_eq!(
+                d.message,
+                "no glyph in the math fonts (SVG and PNG leave a blank space): \
+                 '\u{4e2d}' (U+4E2D), '\u{6587}' (U+6587)"
+            );
+            assert_eq!(at(src, d), "\u{4e2d}", "{src:?}");
+        }
+        let raw = "$$\\foo{\u{4e2d}}$$";
+        let d = errors(0.into(), raw, lines(&[raw]), whole(raw), Delim::Dollar);
+        assert_eq!((d.len(), d[0].severity), (1, Severity::Error));
     }
 
     #[cfg(not(feature = "math"))]

@@ -5,11 +5,13 @@ pub mod analysis;
 mod collapse;
 pub mod edit;
 mod entities;
+#[doc(hidden)]
 pub mod formula;
 mod graph;
 pub(crate) mod lower;
 mod model;
 mod parser;
+pub(crate) mod record;
 pub(crate) mod scan;
 mod shape;
 pub(crate) mod text;
@@ -17,11 +19,16 @@ pub(crate) mod text;
 use rowan::GreenNode;
 
 pub use collapse::{Collapsed, Origin};
+#[doc(hidden)]
 pub use graph::Measure;
+#[doc(hidden)]
+pub use model::clean;
 pub use model::{
     Arrow, ClassDef, Click, Compass, Delim, Direction, Edge, EdgeOrder, Flowchart, Label, Metadata,
-    Node, Note, NoteSide, RankEnd, Row, Shape, Span, Stroke, Style, Subgraph, clean,
+    Node, Note, NoteSide, RankEnd, Row, Shape, Span, Stroke, Style, Subgraph,
 };
+
+pub use record::{Align, Field, Record};
 
 use crate::diagnostic::Diagnostic;
 use crate::syntax::SyntaxNode;
@@ -40,7 +47,9 @@ pub struct Parse {
 }
 
 impl Parse {
-    /// Root of the syntax tree. Its text is always identical to the parsed source.
+    /// Root of the syntax tree. Its text is always identical to the parsed source. Its type is
+    /// `rowan`'s, so it is not part of the documented API.
+    #[doc(hidden)]
     pub fn syntax(&self) -> SyntaxNode {
         SyntaxNode::new_root(self.green.clone())
     }
@@ -89,6 +98,7 @@ impl Parse {
 }
 
 /// A flowchart model plus every diagnostic from parsing and lowering.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Lowered {
     pub flowchart: Flowchart,

@@ -31,12 +31,13 @@ hosting them:
 </script>
 ```
 
-Or from GitHub: each release after 0.6.0 attaches `sirene-wasm-X.Y.Z.tar.gz`. Both hold:
+Or from GitHub: each release attaches `sirene-wasm-X.Y.Z.tar.gz`. Both hold:
 
 | File | |
 | --- | --- |
 | `sirene.wasm` | the module (about 4.3 MB, 1.5 MB gzipped); SVG and ASCII output |
 | `sirene-wasm.js` | the loader: a plain script that sets `window.SireneWasm` |
+| `sirene-wasm.d.ts` | the loader's TypeScript types |
 | `LICENSE-MIT`, `LICENSE-APACHE`, `THIRD-PARTY-NOTICES` | licenses |
 
 ```
@@ -210,18 +211,18 @@ bytes.
 | `format` | `svg` (default), `ascii` (printable ASCII), `text` (box-drawing characters) |
 | `lang` | `detect` (default, from the source's header), `mermaid`, `plantuml` or `puml`, `dot` or `graphviz`, `latex` or `tex` (one formula), `visio` or `vsdx` (a `.vsdx` package, given as bytes; also detected by its `PK` magic) |
 | `page` | For a Visio drawing, the page to draw, from 0 (default 0) |
-| `theme` | `dark` (default), `light`; a diagram's own `theme` setting applies over it |
+| `theme` | `light` (default), `dark`; a diagram's own `theme` setting applies over it |
 | `font` | A font family to name in the SVG's text, e.g. `"Fira Code"`; the browser draws it from installed fonts (default: sirene's) |
 | `fontSize` | The SVG's text size in pixels, 4 to 200 (default: the theme's) |
 
-An unknown value for `format`, `lang`, or `theme` throws.
+An unknown value for `format`, `lang`, or `theme`, or a `fontSize` out of range, throws.
 
 | Result | |
 | --- | --- |
 | `ok` | `true` when a drawing was made, also when its source has mistakes |
 | `output` | the SVG document, or the text for `ascii` and `text`; `null` when `ok` is false |
 | `error` | why nothing was drawn; `null` when `ok` |
-| `diagnostics` | `[{ severity, line, column, message }]`, `severity` `"error"` or `"warning"`, `line` and `column` from 1 (both 1 for a Visio drawing) |
+| `diagnostics` | `[{ severity, line, column, message }]`, `severity` `"error"` or `"warning"`, `line` and `column` from 1 (both 1 for a Visio drawing); `column` counts UTF-16 code units from the line start, as `highlight` does, not counting a leading byte order mark |
 | `pages` | the page count of a Visio drawing |
 
 `highlight(source, { lang })` returns the spans to color in a source, `[{ start, end, class }]`, in
@@ -236,8 +237,8 @@ before `offset`) completes it. `kind` is `header`, `keyword`, `name`, `shape`, `
 the item, or `null`. The docs' editors use it; see [Editor integration](language-server.md) for
 other editors.
 
-`renderAll(scope, options)` draws the blocks under `scope` (default `document`); `options.theme`
-defaults to `light`.
+`renderAll(scope, options)` draws the blocks under `scope` (default `document`), with
+`theme`, `font`, and `fontSize` as for `render`.
 
 A source that crashes the module returns `ok: false` and the next call starts a fresh instance.
 `format: "png"` exists only in a module built with the `png` feature (`cargo build -p sirene-wasm

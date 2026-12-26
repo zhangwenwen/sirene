@@ -66,7 +66,10 @@ the side it leaves or enters by. Tests: `flat_edges` and `rank.rs` in `src/layou
 
 ## LAYOUT-5 Order
 
-Long edges get a dummy per intermediate rank. Items in each rank are ordered by barycenter
+Long edges get a dummy per intermediate rank. The dummies of all edges, in every container, number
+at most 500,000 (an edge label counts as one); past that, layout fails with an error rather than
+spend time and memory on the product of long edges and their spans (LANGS-8). Test:
+`dummy_budget` in `src/layout`. Items in each rank are ordered by barycenter
 sweeps, keeping the order with the fewest crossings, counted in O(E log V) per gap. A node with
 an `ordering` keeps the first elements of its edges leaving downward (`Out`), or the last of
 its edges entering from above (`In`), in edge input order along their rank; edges whose ends
@@ -86,20 +89,30 @@ An edge leaves the downstream side of its upper item and enters the upstream sid
 item. The ports on one side of a node are spread evenly across it, inset from the corners, and
 ordered by the position of the other end; an end with a compass point toward one end of the
 side (west or east across a top-down rank, north or south across a left-right one) is placed
-before or after the ends without one. An end anchored to a line of a node (a record port)
-joins that line's middle when the node's container runs left-right or right-left, kept on the
-side; the anchor is ignored across a top-down rank. A node grows along the rank when its ports
+before or after the ends without one. An end anchored to a part of a node (a record field, a
+table row) joins that part's middle, kept on the side: its height in a left-right or right-left
+container, its distance along the side in a top-down one. A table row anchors only the first.
+The order of a rank (LAYOUT-5) counts where on a node such ends and compass points are, so
+edges of one node do not cross for having ports. A node grows along the rank when its ports
 would not fit. An edge reaching a node inside a cluster, or the cluster itself, crosses the
 cluster border at its own port on the corresponding side. A narrow cluster side reduces the
 requested port inset to make room for its ports.
+
+A label at an edge's end (`EdgeSpec::ends`, a multiplicity) is beside its port, on the left of a
+line that leaves its node downward and turned with the direction otherwise. The ports of a side
+with such labels are far enough apart for them, the node grows when they do not fit, and the
+outermost label may reach past the corner, where the node keeps its neighbors away. A cluster does
+not grow for them. Test: `end_labels_are_clear` in `scene/tests.rs`.
 
 ## LAYOUT-8 Routes
 
 Routes are orthogonal. Between two ranks a route runs along the main axis and turns at most once
 onto a cross-axis track in the gap; gaps grow to fit their tracks. Tracks are ordered so a route
-does not run along another route's segment. In a gap of up to 1,000 turning routes a route also
+does not run along another route's segment. A gap is at least as tall as the end labels in it, and
+its tracks start past those a route's cross-axis part would run over. In a gap of up to 1,000 turning routes a route also
 turns before crossing another's cross-axis part where it can; past that, only shared columns
-order the tracks, so a large gap costs time near linear in its routes (LANGS-8). A route starts on its source's border, ends on its
+order the tracks. A route takes the lowest free track that order allows, or a new track once 64
+tracks it tried are taken, so a large gap costs time near linear in its routes (LANGS-8). A route starts on its source's border, ends on its
 target's border, and passes through its label rect. The points run from the edge's source to its
 target.
 

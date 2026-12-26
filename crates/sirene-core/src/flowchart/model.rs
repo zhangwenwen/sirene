@@ -2,6 +2,8 @@
 
 use rowan::TextRange;
 
+use super::record::Record;
+
 pub use super::shape::Shape;
 
 /// Layout direction of a diagram or subgraph (FLOWMO-3).
@@ -32,6 +34,7 @@ impl Direction {
 }
 
 /// Label text with its markup flavor (FLOWMO-6).
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Label {
     /// Decoded text; lines are separated by `\n`.
@@ -56,6 +59,7 @@ impl std::fmt::Debug for Label {
 }
 
 /// The delimiters of a formula in label text (LEMB-1, LEMB-2): each source language has its own.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Delim {
     /// Mermaid's `$$...$$`, typeset in display style.
@@ -106,6 +110,23 @@ impl Delim {
         }
     }
 
+    /// Whether `line` is drawn as other than its text: it holds a formula, or PlantUML markup.
+    pub(crate) fn styled(self, line: &str) -> bool {
+        match self {
+            Delim::Dollar | Delim::DollarRaw => !self.ranges(line).is_empty(),
+            Delim::Latex => crate::plantuml::creole::styles(line),
+        }
+    }
+
+    /// `line` as the runs it is drawn as: text and formulas, and for PlantUML in the styles its
+    /// markup gives.
+    pub(crate) fn runs(self, line: &str) -> Vec<Span> {
+        match self {
+            Delim::Dollar | Delim::DollarRaw => super::formula::runs(line, self),
+            Delim::Latex => crate::plantuml::creole::label_spans(line),
+        }
+    }
+
     /// The text of a formula run between its delimiters.
     fn body(self, text: &str) -> Option<&str> {
         let (open, close) = self.lens(text);
@@ -139,6 +160,14 @@ impl Label {
         }
     }
 
+    /// A markdown label: `**bold**` and `*italic*` are styles.
+    pub fn markdown(text: impl Into<String>) -> Self {
+        Self {
+            markdown: true,
+            ..Self::plain(text)
+        }
+    }
+
     /// Display lines: markdown emphasis markers dropped and control characters replaced with
     /// spaces.
     pub fn lines(&self) -> Vec<String> {
@@ -152,17 +181,17 @@ impl Label {
     /// `_italic_` become styles (FLOWMO-6); markers without a partner stay as text. Plain labels
     /// are one unstyled span per line.
     pub fn spans(&self) -> Vec<Vec<Span>> {
-        // PlantUML text (`Delim::Latex`) is Creole: `**bold**` and `//italic//`, and the tags
-        // `<b>` and `<i>`. A label with a formula keeps its source for the fallback text.
-        let creole = self.delim == Delim::Latex && !self.markdown && !self.has_formula();
+        // PlantUML text (`Delim::Latex`) is Creole: `**bold**`, `//italic//`, lists, and tags
+        // such as `<b>`. A label with a formula keeps its source for the fallback text.
+        if self.delim == Delim::Latex && !self.markdown && !self.has_formula() {
+            return crate::plantuml::creole::block(self.text.split('\n').map(clean));
+        }
         self.text
             .split('\n')
             .map(|line| {
                 let line = clean(line);
                 if self.markdown {
                     markdown_spans(&line)
-                } else if creole {
-                    crate::plantuml::creole::label_spans(&line)
                 } else {
                     vec![Span::plain(line)]
                 }
@@ -178,10 +207,28 @@ impl Label {
         if !self.has_formula() {
             return self.spans();
         }
+        if self.delim == Delim::Latex {
+            return crate::plantuml::creole::block(self.text.split('\n').map(clean));
+        }
         self.text
             .split('\n')
             .map(|line| math_line(&clean(line), self.delim))
             .collect()
+    }
+
+    /// Whether [`runs`](Label::runs) differs from the text: some line holds a formula, or
+    /// PlantUML markup.
+    pub(crate) fn styled(&self) -> bool {
+        self.text
+            .split('\n')
+            .any(|line| self.delim.styled(&clean(line)))
+    }
+
+    /// Whether the lines are aligned at their left: PlantUML text with a list in it.
+    pub(crate) fn listed(&self) -> bool {
+        self.delim == Delim::Latex
+            && !self.markdown
+            && self.text.split('\n').any(crate::plantuml::creole::listed)
     }
 
     /// Whether some line holds a formula in the label's delimiters.
@@ -193,6 +240,7 @@ impl Label {
 }
 
 /// A run of label text in one style, or a formula.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Span {
     /// The text. For a formula, its source as written, `$$` delimiters included: what is drawn
@@ -204,6 +252,8 @@ pub struct Span {
     pub math: bool,
     /// Whether a formula span keeps `\\` as written ([`Delim::DollarRaw`]).
     pub raw: bool,
+    /// The text's own color (PlantUML's `<color:red>`); `None` for the label's.
+    pub color: Option<crate::scene::Color>,
 }
 
 impl Span {
@@ -393,8 +443,7 @@ fn markdown_spans(line: &str) -> Vec<Span> {
                 text: text.to_owned(),
                 bold,
                 italic,
-                math: false,
-                raw: false,
+                ..Span::default()
             }),
         }
     }
@@ -422,6 +471,7 @@ pub struct Style {
 pub type Metadata = Vec<(String, String)>;
 
 /// A `click` action (FLOWMO-14).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Click {
     Callback { name: String, args: Vec<String> },
@@ -429,6 +479,7 @@ pub enum Click {
 }
 
 /// One row of a compartment: cells aligned in columns across the section (LANGS-3).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Row {
     pub cells: Vec<String>,
@@ -445,6 +496,7 @@ impl Row {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub id: String,
@@ -453,6 +505,9 @@ pub struct Node {
     /// Compartments under the label, each a list of rows, separated by rules (LANGS-3); empty
     /// for an ordinary node.
     pub sections: Vec<Vec<Row>>,
+    /// The fields of a DOT record, drawn in place of the label, which is the first field's text
+    /// (DOT-3).
+    pub record: Option<Record>,
     pub classes: Vec<String>,
     pub styles: Vec<Style>,
     pub click: Option<Click>,
@@ -463,6 +518,7 @@ pub struct Node {
 }
 
 /// Line style of an edge (FLOWMO-8).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stroke {
     Normal,
@@ -473,6 +529,7 @@ pub enum Stroke {
 
 /// Arrowhead at one end of an edge (FLOWMO-8), and the markers of class and ER diagrams
 /// (LANGS-3), which flowcharts never use.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrow {
     Point,
@@ -494,6 +551,7 @@ pub enum Arrow {
     OneMany,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edge {
     /// User-defined id from `id@-->`.
@@ -512,7 +570,7 @@ pub struct Edge {
     /// Where on the source and target nodes the edge attaches (DOT's compass ports).
     pub ports: [Option<Compass>; 2],
     /// The line of the source and target nodes each end joins (DOT's record ports): the
-    /// label's lines, then each section's rows in order.
+    /// label's lines, then each section's rows in order, or the text fields of a record.
     pub rows: [Option<usize>; 2],
     pub label: Option<Label>,
     /// Labels beside the source and target ends, such as multiplicities (LANGS-3).
@@ -537,6 +595,7 @@ impl Node {
             label,
             shape,
             sections: Vec::new(),
+            record: None,
             classes: Vec::new(),
             styles: Vec::new(),
             click: None,
@@ -581,6 +640,7 @@ impl Edge {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subgraph {
     pub id: String,
@@ -615,6 +675,7 @@ impl Subgraph {
 }
 
 /// Which side of its target a note sits on (LANGS-3).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteSide {
     /// Left of the target in a vertical layout, above it in a horizontal one.
@@ -624,15 +685,19 @@ pub enum NoteSide {
 }
 
 /// A note beside a node, joined to it by a dashed line (LANGS-3).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Note {
     /// The node the note is about.
     pub target: String,
     pub side: NoteSide,
     pub label: Label,
+    /// `fill`, `stroke`, and `color`, where the source gives the note its own.
+    pub styles: Vec<Style>,
     pub range: TextRange,
 }
 
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassDef {
     pub name: String,
@@ -640,6 +705,7 @@ pub struct ClassDef {
 }
 
 /// A lowered flowchart.
+#[non_exhaustive]
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Flowchart {
     /// Manual displacement from automatic layout, in unscaled scene pixels.
@@ -730,6 +796,7 @@ impl Compass {
 }
 
 /// Which of a node's edges keep their source order along the rank (LAYOUT-5).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EdgeOrder {
     /// The edges leaving the node.
@@ -739,6 +806,7 @@ pub enum EdgeOrder {
 }
 
 /// Where a group of nodes is ranked (LAYOUT-4).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RankEnd {
     /// In the first rank, which other nodes may share.

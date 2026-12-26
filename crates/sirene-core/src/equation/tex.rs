@@ -36,7 +36,8 @@ const KEPT: &[&str] = &[
 
 /// A TeX file's formula (see [`Equation::tex`]).
 pub(super) fn lower(src: &str) -> (Equation, Vec<Diagnostic>) {
-    let whole = 0..src.len();
+    // A byte order mark is not part of the code, so a wrapper after it is still seen.
+    let whole = crate::lines::bom_len(src)..src.len();
     let body = if is_document(src) {
         match document(src) {
             Some(body) => body,
@@ -68,23 +69,31 @@ fn equation(src: &str, body: Range<usize>, inline: bool) -> (Equation, Vec<Diagn
 
 #[cfg(feature = "math")]
 fn diagnose(equation: &Equation, body: Range<usize>, d: &mut Vec<Diagnostic>) {
-    if let Err(e) = equation.typeset() {
-        let end = body.start + equation.source.len();
-        let at = |o: usize| (body.start + o).min(end);
-        let (start, stop) = (at(e.span.start), at(e.span.end));
-        // A token's span takes the whitespace after it.
-        let kept = equation.source.get(start - body.start..stop - body.start);
-        let stop = kept.map_or(stop, |t| {
-            let trimmed = t.trim_end();
-            start
-                + if trimmed.is_empty() {
-                    t.len()
-                } else {
-                    trimmed.len()
-                }
-        });
-        d.push(Diagnostic::new(range(start, stop.max(start)), e.message));
-    }
+    let e = match equation.typeset() {
+        Ok(formula) => {
+            if let Some((span, message)) = super::missing_glyphs(&equation.source, &formula) {
+                let at = range(body.start + span.start, body.start + span.end);
+                d.push(Diagnostic::warning(at, message));
+            }
+            return;
+        }
+        Err(e) => e,
+    };
+    let end = body.start + equation.source.len();
+    let at = |o: usize| (body.start + o).min(end);
+    let (start, stop) = (at(e.span.start), at(e.span.end));
+    // A token's span takes the whitespace after it.
+    let kept = equation.source.get(start - body.start..stop - body.start);
+    let stop = kept.map_or(stop, |t| {
+        let trimmed = t.trim_end();
+        start
+            + if trimmed.is_empty() {
+                t.len()
+            } else {
+                trimmed.len()
+            }
+    });
+    d.push(Diagnostic::new(range(start, stop.max(start)), e.message));
 }
 
 #[cfg(not(feature = "math"))]
@@ -271,5 +280,52 @@ mod tests {
         for src in ["x", "$a$ b $c$", "$x\\$", "$$a$ b$$", "\\[x"] {
             assert_eq!(wrapper(src, 0..src.len()), None, "{src}");
         }
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_a_wrapper_is_skipped() {
+        for (src, inner) in [
+            ("\u{feff}$$x^2$$", "x^2"),
+            ("\u{feff}\\[x\\]\n", "x"),
+            ("\u{feff}$x$", "x"),
+            ("\u{feff}\\begin{math}x\\end{math}", "x"),
+            ("\u{feff}x", "x"),
+        ] {
+            let (equation, d) = lower(src);
+            assert_eq!(equation.source, inner, "{src:?}");
+            #[cfg(feature = "math")]
+            assert!(d.is_empty(), "{src:?}: {d:?}");
+            #[cfg(not(feature = "math"))]
+            let _ = d;
+        }
+    }
+
+    #[cfg(feature = "math")]
+    #[test]
+    fn characters_with_no_glyph_are_one_warning_on_the_first() {
+        use crate::diagnostic::Severity;
+        let src = "$$a + \\text{\u{416}\u{436} \u{4e2d}\u{416}}$$";
+        let (_, d) = lower(src);
+        let [w] = d.as_slice() else {
+            panic!("one warning: {d:?}")
+        };
+        assert_eq!(w.severity, Severity::Warning);
+        let at = src.find('\u{416}').unwrap();
+        assert_eq!(
+            (usize::from(w.range.start()), usize::from(w.range.end())),
+            (at, at + 2)
+        );
+        assert!(
+            w.message
+                .contains("'\u{416}' (U+0416), '\u{436}' (U+0436), '\u{4e2d}' (U+4E2D)"),
+            "{}",
+            w.message
+        );
+        // A formula the fonts cover has none.
+        assert!(lower("$$\\text{caf\u{e9}} x$$").1.is_empty());
+        // Past `MAX_NAMED` characters the list ends in `...`.
+        let many: String = ('\u{410}'..='\u{42f}').collect();
+        let (_, d) = bare(&format!("\\text{{{many}}}"), false);
+        assert!(d[0].message.ends_with(", ..."), "{}", d[0].message);
     }
 }

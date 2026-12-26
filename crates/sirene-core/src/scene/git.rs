@@ -61,13 +61,20 @@ pub(super) fn pie_color(theme: &Theme, k: usize) -> Color {
         .map_or_else(|| branch_color(theme, k), |s| s[k % s.len()])
 }
 
-/// Black or white, whichever reads better on `fill`.
+/// White, or near-black where white is hard to read on `fill` (DISPLA-6).
 pub(super) fn ink(fill: Color) -> Color {
-    if luminance(fill) > 0.6 {
-        Color::rgb(0x222222)
+    let white = Color::rgb(0xffffff);
+    if super::paint::contrast(white, fill) >= 3.0 {
+        white
     } else {
-        Color::rgb(0xffffff)
+        Color::rgb(0x222222)
     }
+}
+
+/// Whether `lane` (commit indices in increasing order) has a commit strictly between `s` and
+/// `i`.
+fn between(lane: &[usize], s: usize, i: usize) -> bool {
+    (lane.get(lane.partition_point(|&j| j <= s))).is_some_and(|&j| j < i)
 }
 
 fn mirror_segment(s: Segment, axis: f32) -> Segment {
@@ -382,8 +389,7 @@ pub fn git_graph(graph: &GitGraph, metrics: &impl TextMetrics, theme: &Theme) ->
     for (i, source) in graph.cherry_sources().into_iter().enumerate() {
         let Some(s) = source else { continue };
         let (k, from_k) = (graph.commits[i].branch, graph.commits[s].branch);
-        let blocked = lane_commits[k].iter().any(|&j| s < j && j < i);
-        let points = if blocked {
+        let points = if between(&lane_commits[k], s, i) {
             let next = if from_k > k { k + 1 } else { k - 1 };
             let beside = (cross[k] + cross[next]) / 2.0;
             vec![at(s), pt(along[s], beside), pt(along[i], beside), at(i)]
@@ -489,6 +495,9 @@ mod tests {
         );
         assert_eq!(ink(Color::rgb(0xffffff)), Color::rgb(0x222222));
         assert_eq!(ink(Color::rgb(0x000000)), Color::rgb(0xffffff));
+        // Coral: white has a contrast of 2.5.
+        assert_eq!(ink(Color::rgb(0xff7f50)), Color::rgb(0x222222));
+        assert_eq!(ink(Color::rgb(0x4682b4)), Color::rgb(0xffffff));
         assert_ne!(
             branch_color(&Theme::LIGHT, 0),
             branch_color(&Theme::DARK, 0)
@@ -497,5 +506,29 @@ mod tests {
             branch_color(&Theme::LIGHT, 8),
             branch_color(&Theme::LIGHT, 0)
         );
+    }
+
+    #[test]
+    fn cherry_pick_routing_is_linear() {
+        let lane = [1, 4, 9];
+        for s in 0..12 {
+            for i in 0..12 {
+                let naive = lane.iter().any(|&j| s < j && j < i);
+                assert_eq!(between(&lane, s, i), naive, "{s} {i}");
+            }
+        }
+        assert!(!between(&[], 0, 5));
+
+        let mut src = String::from("gitGraph\n  commit\n  branch dev\n");
+        for k in 0..20_000 {
+            src.push_str(&format!(
+                "  checkout dev\n  commit id: \"d{k}\"\n  checkout main\n  cherry-pick id: \"d{k}\"\n"
+            ));
+        }
+        let (graph, _) = crate::git::parse(&src).lower();
+        assert_eq!(graph.commits.len(), 40_001);
+        let started = std::time::Instant::now();
+        git_graph(&graph, &crate::scene::Approx, &Theme::LIGHT);
+        assert!(started.elapsed().as_secs() < 10);
     }
 }

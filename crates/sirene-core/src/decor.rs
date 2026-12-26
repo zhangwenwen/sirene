@@ -170,7 +170,7 @@ pub fn lines(lines: &[String]) -> Vec<Line> {
 }
 
 /// The rule `line` is: four or more of `-`, `=`, `_`, or `.`.
-fn rule(line: &str) -> Option<Rule> {
+pub(crate) fn rule(line: &str) -> Option<Rule> {
     let c = line.chars().next()?;
     if line.chars().count() < 4 || !line.chars().all(|d| d == c) {
         return None;
@@ -185,7 +185,7 @@ fn rule(line: &str) -> Option<Rule> {
 }
 
 /// The cells of `|a|b|`, each a heading when it starts `=`.
-fn table_row(line: &str) -> Option<Vec<Vec<Run>>> {
+pub(crate) fn table_row(line: &str) -> Option<Vec<Vec<Run>>> {
     let inner = line.strip_prefix('|')?;
     let inner = inner.strip_suffix('|').unwrap_or(inner);
     // A `|` inside a formula (`|x|`) is the formula's.
@@ -200,8 +200,16 @@ fn table_row(line: &str) -> Option<Vec<Vec<Run>>> {
         });
         from = next;
     };
+    // The formulas are in order and apart: one index walks them beside the bars (LANGS-8).
+    let mut next = 0;
     for (i, c) in inner.char_indices() {
-        if c == '|' && !formulas.iter().any(|f| f.contains(&i)) {
+        if c != '|' {
+            continue;
+        }
+        while formulas.get(next).is_some_and(|f| f.end <= i) {
+            next += 1;
+        }
+        if !formulas.get(next).is_some_and(|f| f.contains(&i)) {
             cut(i, i + 1);
         }
     }
@@ -211,7 +219,7 @@ fn table_row(line: &str) -> Option<Vec<Vec<Run>>> {
 
 /// The list marker at the start of `line` and the rest. `numbers` counts each open numbered
 /// level, and is cleared by a line that is not a list item.
-fn marker<'a>(line: &'a str, numbers: &mut Vec<usize>) -> (Marker, &'a str) {
+pub(crate) fn marker<'a>(line: &'a str, numbers: &mut Vec<usize>) -> (Marker, &'a str) {
     let first = line.chars().next();
     if let Some(c @ ('*' | '#')) = first {
         let level = line.chars().take_while(|&d| d == c).count();
@@ -231,7 +239,7 @@ fn marker<'a>(line: &'a str, numbers: &mut Vec<usize>) -> (Marker, &'a str) {
 }
 
 /// `= text`, `== text ==`, ... as its text, and whether it was a heading.
-fn heading(line: &str) -> (&str, bool) {
+pub(crate) fn heading(line: &str) -> (&str, bool) {
     let eq = line.chars().take_while(|&c| c == '=').count();
     match line[eq..].strip_prefix(' ') {
         Some(rest) if eq >= 1 => (rest.trim_end().trim_end_matches('=').trim_end(), true),
@@ -445,5 +453,28 @@ mod tests {
         // The bars of the formula are not cell breaks.
         assert!(l[1].cells[1][0].span.text.contains("|x|"));
         assert!(l[0].runs.is_empty());
+    }
+
+    #[test]
+    fn bars_between_and_inside_several_formulas() {
+        let row = table_row("|<math>|a|</math>| b |<latex>|c|</latex>|d|").unwrap_or_default();
+        let texts: Vec<String> = row
+            .iter()
+            .map(|c| c.iter().map(|r| r.span.text.as_str()).collect())
+            .collect();
+        assert_eq!(texts.len(), 4);
+        assert!(texts[0].contains("|a|") && texts[2].contains("|c|"));
+        assert_eq!((texts[1].as_str(), texts[3].as_str()), ("b", "d"));
+    }
+
+    #[test]
+    fn many_bars_before_many_formulas_are_linear() {
+        // Each bar was checked against every formula (LANGS-8).
+        let mut line = "|x".repeat(20_000);
+        line.push('|');
+        line.push_str(&"<math>x</math>".repeat(20_000));
+        let start = std::time::Instant::now();
+        assert_eq!(table_row(&line).map(|r| r.len()), Some(20_001));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

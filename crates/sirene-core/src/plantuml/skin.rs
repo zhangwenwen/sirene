@@ -38,8 +38,8 @@ const PROPERTIES: [&str; 12] = [
     "linecolor",
 ];
 
-/// Settings read without effect, that are not worth a warning.
-const NO_EFFECT: [&str; 2] = ["actorstyle", "linetype"];
+/// The `actorStyle` values the use case lowering draws (PDSC-2).
+const ACTOR_STYLES: [&str; 4] = ["awesome", "hollow", "default", "stickman"];
 
 /// What the settings of a document do.
 #[derive(Debug, Default)]
@@ -581,7 +581,13 @@ pub(crate) fn resolve(params: &[Param], kind: Kind) -> Skin {
     for p in params {
         let prop = PROPERTIES.iter().find(|q| p.key.ends_with(**q));
         let Some(&prop) = prop else {
-            if !NO_EFFECT.contains(&p.key.as_str()) {
+            // Use case diagrams draw `actorStyle` in their lowering.
+            if p.key == "actorstyle" && kind == Kind::Description {
+                let value = p.value.trim().to_ascii_lowercase();
+                if !ACTOR_STYLES.contains(&value.as_str()) {
+                    skin.bad_value(p);
+                }
+            } else {
                 skin.unsupported(p);
             }
             continue;
@@ -610,10 +616,18 @@ pub(crate) fn resolve(params: &[Param], kind: Kind) -> Skin {
                 Some(v) => skin.elements.push((keyword.to_owned(), css, v)),
                 None => skin.bad_value(p),
             },
+            // Shadows are never drawn.
+            None if prop == "shadowing" && off(&p.value) => {}
             None => skin.unsupported(p),
         }
     }
     skin
+}
+
+/// Whether a setting's value turns it off.
+fn off(value: &str) -> bool {
+    let v = value.trim().trim_end_matches(';').trim_end();
+    v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") || v.parse() == Ok(0.0)
 }
 
 enum Target {
@@ -794,6 +808,9 @@ impl Skin {
                 // Ahead of the element's own `#color`, which wins.
                 n.styles.splice(0..0, styles(&k));
             }
+        }
+        for n in &mut chart.notes {
+            n.styles.splice(0..0, styles("note"));
         }
         for s in &mut chart.subgraphs {
             let keyword = match kind {
@@ -1056,5 +1073,34 @@ mod tests {
         let skin = resolve(&params, Kind::Sequence);
         assert_eq!(skin.theme, [p("mainBkg", "#ddd")]);
         assert_eq!(skin.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn linetype_and_actor_style_outside_use_cases_warn() {
+        let messages = |src: &str, kind| -> Vec<String> {
+            resolve(&read(src), kind)
+                .diagnostics
+                .into_iter()
+                .map(|d| d.message)
+                .collect()
+        };
+        let lt = "skinparam linetype ortho\nskinparam linetype polyline\n";
+        for kind in [Kind::Description, Kind::Class, Kind::Sequence] {
+            assert_eq!(
+                messages(lt, kind),
+                ["`linetype` is not drawn; ignoring it"; 2],
+                "{kind:?}"
+            );
+        }
+        let actor = "skinparam actorStyle awesome\n";
+        assert!(messages(actor, Kind::Description).is_empty());
+        assert_eq!(
+            messages(actor, Kind::Sequence),
+            ["`actorstyle` is not drawn; ignoring it"]
+        );
+        assert_eq!(
+            messages("skinparam actorStyle bogus\n", Kind::Description),
+            ["`bogus` is not a value sirene reads; ignoring it"]
+        );
     }
 }

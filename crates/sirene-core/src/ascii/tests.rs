@@ -449,6 +449,89 @@ fn control_characters_become_spaces() {
     );
 }
 
+/// Control characters in labels of every kind leave the drawing as spaces, one column each, so
+/// a label cannot send terminal escape sequences and tabs keep columns lined up (ASCIIR-2).
+#[test]
+fn control_characters_never_reach_the_output() {
+    for src in [
+        "pie\n  \"\u{1b}]0;pwned\u{7}\u{1b}[31mred\" : 1\n  \"b\" : 2\n",
+        "mindmap\n  root\n    \u{1b}[31mred\u{9b}x\n",
+        "journey\n  section S\n    a\u{7f}b: 5: Me\n",
+    ] {
+        let lowered = crate::diagram::lower(src);
+        for options in [Options::ASCII, Options::UNICODE] {
+            let out = lowered.ascii(&options).unwrap();
+            assert!(!out.chars().any(|c| c != '\n' && c.is_control()), "{out:?}");
+        }
+    }
+    // A tab is one column, as measured, so the bars stay lined up.
+    let out = crate::diagram::lower("pie\n  \"a\tb\" : 1\n  \"abc\" : 1\n")
+        .ascii(&Options::ASCII)
+        .unwrap();
+    let bars: Vec<_> = out.lines().map(|l| l.find('#')).collect();
+    assert_eq!(bars.len(), 2, "{out}");
+    assert_eq!(bars[0], bars[1], "{out}");
+    assert!(out.contains("a b"), "{out}");
+}
+
+#[test]
+fn sanitize_keeps_line_breaks_and_marks() {
+    assert_eq!(
+        sanitize("a\tb\n\u{1b}[1m\u{85}\u{7f}e\u{301}\n".into()),
+        "a b\n [1m  e\u{301}\n"
+    );
+    let plain = "┌─┐\nok\n".to_owned();
+    assert_eq!(sanitize(plain.clone()), plain);
+    assert_eq!(cell_width('\t'), 1);
+    assert_eq!(cell_width('\n'), 0);
+    assert_eq!(cell_width('\u{301}'), 0);
+    assert_eq!(width("a\tb"), 3);
+}
+
+/// Combining marks in a node label stay on their characters (ASCIIR-2).
+#[test]
+fn combining_marks_are_kept_in_labels() {
+    let marked = "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}";
+    let out = draw_ascii(&format!("flowchart LR\n  A[{marked}] --> B[Cafe\u{301}]\n"));
+    assert!(out.contains(marked), "{out}");
+    assert!(out.contains("Cafe\u{301}"), "{out}");
+    // The marks take no columns: without them, the drawing is the one of the bare label.
+    let bare = draw_ascii("flowchart LR\n  A[\u{928}\u{92e}\u{938}\u{924}] --> B[Cafe]\n");
+    let stripped: String = out
+        .chars()
+        .filter(|c| !matches!(c, '\u{301}' | '\u{94d}' | '\u{947}'))
+        .collect();
+    assert_eq!(stripped, bare);
+}
+
+/// `rows` gives every line's middle at once, as `row` gives them one by one: titled and
+/// untitled tables, several sections, and rows holding formulas.
+#[test]
+fn rows_match_row_one_by_one() {
+    let sources = [
+        "@startjson\n{\"a\": 1, \"b\": [2, 3], \"c\": {\"d\": true}}\n@endjson\n",
+        "@startyaml\nk:\n  - a\n  - b: 0\nm: n\n@endyaml\n",
+        "classDiagram\n  class A {\n    +int x\n    +f() int\n  }\n  class B\n  A --> B\n",
+        "classDiagram\n  class A {\n    +$$x^2$$ y\n    +z\n    +g() $$\\frac{a}{b}$$\n  }\n",
+    ];
+    for src in sources {
+        let lowered = crate::diagram::lower(src);
+        let chart = lowered.diagram.graph().expect("a graph model");
+        assert!(chart.nodes.iter().any(|n| !n.sections.is_empty()), "{src}");
+        for charset in [Charset::Ascii, Charset::Unicode] {
+            let cells = Rows::new(charset);
+            let measure = CellsIn(&cells);
+            for node in &chart.nodes {
+                let all = measure.rows(node).expect("rows");
+                let one: Vec<i32> = (0..all.len() + 2)
+                    .map_while(|k| measure.row(node, k))
+                    .collect();
+                assert_eq!(all, one, "{src} {}", node.id);
+            }
+        }
+    }
+}
+
 /// The default options draw printable ASCII, as `sirene ascii` does; `UNICODE` draws box-drawing
 /// characters, as `sirene text` does.
 #[test]

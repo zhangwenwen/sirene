@@ -8,10 +8,13 @@
 pub mod markdown;
 #[cfg(test)]
 mod tests;
+mod text;
 mod vocab;
 
+use std::collections::HashMap;
 use std::ops::Range;
 
+use crate::Error;
 use crate::diagram::{self, Diagram, Kind, Lang, Lowered};
 use crate::flowchart::Shape;
 use crate::highlight::{self, Class};
@@ -438,7 +441,7 @@ pub fn hover(src: &str, offset: usize, lang: Option<Lang>) -> Option<Hover> {
             format!(
                 "{} `{}`{label}\n\n{count} mention{plural}",
                 n.kind.name(),
-                n.id
+                n.shown(src)
             ),
         );
     }
@@ -525,20 +528,89 @@ pub fn references(src: &str, offset: usize, lang: Option<Lang>) -> Vec<Range<usi
         .unwrap_or_default()
 }
 
+/// The range of the name at `offset`, when there is one to rename (LSP-11).
+pub fn renamable(src: &str, offset: usize, lang: Option<Lang>) -> Option<Range<usize>> {
+    let offset = floor(src, offset);
+    let name = Doc::new(src, lang).name_at(offset)?;
+    let at = |r: &Range<usize>| touches(src, r, offset) && src[r.clone()] == name.id;
+    name.mentions.into_iter().find(at)
+}
+
+/// The ranges to replace with `name` to rename the name at `offset`, in source order (LSP-11).
+///
+/// An error when there is no name at `offset`, when `name` is one the diagram already defines,
+/// and when the diagram would not read the same with it.
+pub fn rename(
+    src: &str,
+    offset: usize,
+    name: &str,
+    lang: Option<Lang>,
+) -> Result<Vec<Range<usize>>, Error> {
+    let doc = Doc::new(src, lang);
+    let Some(old) = doc.name_at(floor(src, offset)) else {
+        return Err(Error::new("there is no name here to rename"));
+    };
+    if name == old.id {
+        return Ok(Vec::new());
+    }
+    let names = doc.names();
+    if names.iter().any(|n| n.id == name) {
+        return Err(Error::new(format!("the diagram already has a `{name}`")));
+    }
+    // Such as an activity's step, or a mention with its characters escaped.
+    if old.mentions.iter().any(|r| src[r.clone()] != old.id) {
+        return Err(Error::new("what is here is not written as a name"));
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut at = 0;
+    for r in &old.mentions {
+        out.push_str(&src[at..r.start]);
+        out.push_str(name);
+        at = r.end;
+    }
+    out.push_str(&src[at..]);
+    // The same names, mentioned as often and with the same labels, and as many problems. Labels
+    // and other ids can hold the name (a class's label, a composite state's start), so the old
+    // and the new one count as equal in them.
+    let new = Doc::new(&out, lang);
+    let (long, short) = if name.len() > old.id.len() {
+        (name, old.id.as_str())
+    } else {
+        (old.id.as_str(), name)
+    };
+    let either = |s: &str| match short {
+        "" => s.to_owned(),
+        _ => s.replace(long, "\0").replace(short, "\0"),
+    };
+    let shape = |n: &Name| (either(&n.id), n.kind, either(&n.label), n.mentions.len());
+    let same = new.kind() == doc.kind()
+        && new.lowered.diagnostics.len() == doc.lowered.diagnostics.len()
+        && new.names().iter().map(shape).eq(names.iter().map(shape));
+    if !same {
+        return Err(Error::new(format!(
+            "`{name}` cannot be written as a name here"
+        )));
+    }
+    Ok(old.mentions)
+}
+
 /// The names `src` defines, in the order of their first mentions (LSP-5).
 pub fn symbols(src: &str, lang: Option<Lang>) -> Vec<Symbol> {
     Doc::new(src, lang)
         .names()
         .into_iter()
-        .map(|n| Symbol {
-            label: if n.label.is_empty() {
-                n.id.clone()
-            } else {
-                n.label
-            },
-            name: n.id,
-            kind: n.kind,
-            range: n.mentions[0].clone(),
+        .map(|n| {
+            let name = n.shown(src).to_owned();
+            Symbol {
+                label: if n.label.is_empty() {
+                    name.clone()
+                } else {
+                    n.label
+                },
+                name,
+                kind: n.kind,
+                range: n.mentions[0].clone(),
+            }
         })
         .collect()
 }
@@ -556,6 +628,52 @@ struct Name {
     kind: SymbolKind,
     label: String,
     mentions: Vec<Range<usize>>,
+}
+
+impl Name {
+    /// Whether `src` has the name: not a state's `[*]`, a note, or an activity's step, whose ids
+    /// are made up.
+    fn is_written(&self, src: &str) -> bool {
+        self.mentions.iter().any(|r| src[r.clone()] == self.id)
+    }
+
+    /// The name, or else the first line of its label or of what is written there.
+    fn shown<'a>(&'a self, src: &'a str) -> &'a str {
+        if self.is_written(src) {
+            return &self.id;
+        }
+        let first = |s: &'a str| s.lines().map(str::trim).find(|l| !l.is_empty());
+        first(&self.label)
+            .or_else(|| first(&src[self.mentions[0].clone()]))
+            .unwrap_or(&self.id)
+    }
+}
+
+/// The ranges of each word (a run of letters, digits, and `_`) in a source, built on first use.
+type WordIndex<'a> = std::cell::OnceCell<HashMap<&'a str, Vec<Range<usize>>>>;
+
+/// The ranges of each word of `src`, in order.
+fn word_runs(src: &str) -> HashMap<&str, Vec<Range<usize>>> {
+    let mut out: HashMap<&str, Vec<Range<usize>>> = HashMap::new();
+    let mut start = None;
+    let ends = src.char_indices().map(Some).chain([None]);
+    for c in ends {
+        let at = c.map_or(src.len(), |(i, _)| i);
+        match (
+            start,
+            c.is_some_and(|(_, c)| c.is_alphanumeric() || c == '_'),
+        ) {
+            (None, true) => start = Some(at),
+            (Some(s), false) => {
+                if let Some(word) = src.get(s..at) {
+                    out.entry(word).or_default().push(s..at);
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 impl<'a> Doc<'a> {
@@ -619,6 +737,9 @@ impl<'a> Doc<'a> {
                 });
             }
         };
+        let index = WordIndex::new();
+        let text = text::ranges(self.src, self.kind());
+        let words = |name: &str| self.words(name, &index, &text);
         let mut diagram = &self.lowered.diagram;
         while let Diagram::Decorated(d) = diagram {
             diagram = &d.diagram;
@@ -626,23 +747,16 @@ impl<'a> Doc<'a> {
         match diagram {
             Diagram::Graph(g) => {
                 for n in &g.nodes {
-                    // A mention runs over the node's shape and label; keep the id.
-                    let mut mentions: Vec<Range<usize>> = n
+                    let recorded = n
                         .mentions
                         .iter()
-                        .map(|r| {
-                            let (start, end) = (usize::from(r.start()), usize::from(r.end()));
-                            match self.src.get(start..end) {
-                                Some(m) if m.starts_with(n.id.as_str()) => {
-                                    start..start + n.id.len()
-                                }
-                                _ => start..end,
-                            }
-                        })
-                        .collect();
-                    if mentions.is_empty() {
-                        mentions = self.words(&n.id);
-                    }
+                        .map(|r| usize::from(r.start())..usize::from(r.end()));
+                    // DOT records every mention; the others not `style A`, `note for A`, and such.
+                    let words = match self.kind().lang() {
+                        Lang::Dot if !n.mentions.is_empty() => Vec::new(),
+                        _ => words(&n.id),
+                    };
+                    let mentions = self.mentions(&n.id, recorded, words);
                     push(&n.id, SymbolKind::Node, n.label.text.clone(), mentions);
                 }
                 for s in g.subgraphs.iter().filter(|s| !s.region) {
@@ -650,7 +764,7 @@ impl<'a> Doc<'a> {
                         &s.id,
                         SymbolKind::Cluster,
                         s.title.text.clone(),
-                        self.words(&s.id),
+                        words(&s.id),
                     );
                 }
             }
@@ -660,34 +774,88 @@ impl<'a> Doc<'a> {
                         &p.id,
                         SymbolKind::Participant,
                         p.label.join(" "),
-                        self.words(&p.id),
+                        words(&p.id),
                     );
                 }
             }
             Diagram::Git(g) => {
                 for b in &g.branches {
-                    push(
-                        &b.name,
-                        SymbolKind::Branch,
-                        String::new(),
-                        self.words(&b.name),
-                    );
+                    push(&b.name, SymbolKind::Branch, String::new(), words(&b.name));
                 }
             }
             _ => {}
         }
+        apart(&mut out);
         out.sort_by_key(|n| n.mentions[0].start);
         out
     }
 
-    /// The whole-word occurrences of `name` outside comments and label text: not after a `:` or
-    /// inside brackets on its line, and not in a string other than one holding just the name.
-    fn words(&self, name: &str) -> Vec<Range<usize>> {
-        if name.is_empty() {
-            return Vec::new();
+    /// The mentions of a node: `words`, and the name in each range lowering `recorded`, which runs
+    /// over the node's shape and label or its whole statement. A range that does not have the
+    /// name as it is written is kept whole.
+    fn mentions(
+        &self,
+        name: &str,
+        recorded: impl Iterator<Item = Range<usize>>,
+        words: Vec<Range<usize>>,
+    ) -> Vec<Range<usize>> {
+        let mut out = words;
+        let known = out.len();
+        for r in recorded {
+            let text = self.src.get(r.clone()).unwrap_or("");
+            let first = out[..known].partition_point(|w| w.start < r.start);
+            if !text.starts_with(name) && out[first..known].first().is_some_and(|w| w.end <= r.end)
+            {
+                continue;
+            }
+            let found = text.match_indices(name).map(|(i, _)| i).find(|&i| {
+                !joins(text[..i].chars().next_back())
+                    && !joins(text[i + name.len()..].chars().next())
+            });
+            out.push(match found {
+                Some(i) => r.start + i..r.start + i + name.len(),
+                None => r,
+            });
         }
+        out.sort_by_key(|r| (r.start, r.end));
+        out.dedup();
+        out
+    }
+
+    /// The whole-word occurrences of `name` outside comments, the free `text` of the source, and
+    /// labels: not after a `:` or inside brackets on its line, and not in a string other than one
+    /// holding just the name. It is found by its rarest word in `index`, the source's words,
+    /// built on the first lookup, so many names cost one pass over the source.
+    fn words(&self, name: &str, index: &WordIndex<'a>, text: &[Range<usize>]) -> Vec<Range<usize>> {
         let src = self.src;
-        let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let index = index.get_or_init(|| word_runs(src));
+        let rarest = name
+            .split(|c| !joins(Some(c)))
+            .filter(|w| !w.is_empty())
+            .map(|w| (w, index.get(w).map_or(&[][..], Vec::as_slice)))
+            .min_by_key(|(_, at)| at.len());
+        let found: Vec<Range<usize>> = match rarest {
+            Some((word, at)) => {
+                // Where the word first is a whole one in the name.
+                let shift = word_runs(name).get(word).map_or(0, |r| r[0].start);
+                at.iter()
+                    .filter_map(|r| {
+                        let start = r.start.checked_sub(shift)?;
+                        let found = start..start + name.len();
+                        (src.get(found.clone()) == Some(name)).then_some(found)
+                    })
+                    .collect()
+            }
+            None if name.is_empty() => Vec::new(),
+            None => src
+                .match_indices(name)
+                .map(|(i, _)| i..i + name.len())
+                .collect(),
+        };
+        let free = |r: &Range<usize>| {
+            let i = text.partition_point(|t| t.start <= r.start);
+            i.checked_sub(1).is_some_and(|i| r.start < text[i].end)
+        };
         // The spans are in order and do not overlap: the one that can hold `r` starts last
         // at or before it.
         let within = |r: &Range<usize>, class| {
@@ -695,16 +863,20 @@ impl<'a> Doc<'a> {
             let (s, c) = self.spans.get(i.checked_sub(1)?)?;
             (*c == class && r.end <= s.end).then(|| s.clone())
         };
-        src.match_indices(name)
-            .map(|(i, _)| i..i + name.len())
+        found
+            .into_iter()
             .filter(|r| {
                 let line_start = src[..r.start].rfind('\n').map_or(0, |i| i + 1);
                 !joins(src[..r.start].chars().next_back())
                     && !joins(src[r.end..].chars().next())
+                    && !free(r)
                     && within(r, Class::Comment).is_none()
                     && !self.in_label(&src[line_start..r.start])
-                    && within(r, Class::String)
-                        .is_none_or(|s| src[s].trim_matches(|c| c == '"' || c == '\'') == name)
+                    && within(r, Class::String).is_none_or(|s| {
+                        let list = src[line_start..].trim_start().starts_with("cssClass ");
+                        let text = src[s].trim_matches(['"', '\'']);
+                        text == name || (list && text.split(',').any(|t| t.trim() == name))
+                    })
             })
             .collect()
     }
@@ -728,11 +900,7 @@ impl<'a> Doc<'a> {
     fn name_at(&self, offset: usize) -> Option<Name> {
         let word = word_range(self.src, offset).map(|r| &self.src[r]);
         let names = self.names();
-        let holds = |n: &Name| {
-            n.mentions
-                .iter()
-                .any(|r| r.start <= offset && offset <= r.end)
-        };
+        let holds = |n: &Name| n.mentions.iter().any(|r| touches(self.src, r, offset));
         let pos = names
             .iter()
             .position(|n| Some(n.id.as_str()) == word && holds(n))
@@ -776,7 +944,7 @@ impl<'a> Items<'a> {
     /// name of its own.
     fn names(&mut self, doc: &Doc) {
         for n in doc.names() {
-            if n.id != self.typed {
+            if n.id != self.typed && n.is_written(doc.src) {
                 let detail = if n.label.is_empty() || n.label == n.id {
                     n.kind.name().to_owned()
                 } else {
@@ -837,6 +1005,53 @@ fn in_label(before: &str) -> bool {
         }
     }
     depth > 0 || before.replace(":::", "").contains(':')
+}
+
+/// Leaves out the mentions inside one of a longer name (`a` in `a-b`), and those that overlap the
+/// one before them.
+fn apart(names: &mut [Name]) {
+    let mut long: Vec<Range<usize>> = names
+        .iter()
+        .filter(|n| !n.id.chars().all(|c| joins(Some(c))))
+        .flat_map(|n| n.mentions.iter().filter(|r| r.len() == n.id.len()).cloned())
+        .collect();
+    long.sort_by_key(|r| (r.start, r.end));
+    // The furthest end of the ranges up to each.
+    let ends: Vec<usize> = long
+        .iter()
+        .scan(0, |end, r| {
+            *end = r.end.max(*end);
+            Some(*end)
+        })
+        .collect();
+    let end_before = |i: usize| i.checked_sub(1).map_or(0, |i| ends[i]);
+    for n in names {
+        let inside = |r: &Range<usize>| {
+            end_before(long.partition_point(|l| l.start < r.start)) >= r.end
+                || end_before(long.partition_point(|l| l.start <= r.start)) > r.end
+        };
+        let mut kept: Vec<Range<usize>> = Vec::new();
+        for r in n.mentions.iter().filter(|r| !inside(r)) {
+            if kept.last().is_none_or(|last| last.end <= r.start) {
+                kept.push(r.clone());
+            }
+        }
+        if !kept.is_empty() {
+            n.mentions = kept;
+        }
+    }
+}
+
+/// Whether `offset` is in or beside the mention `r`, or beside the quotes around it.
+fn touches(src: &str, r: &Range<usize>, offset: usize) -> bool {
+    let quoted = src[..r.start].ends_with('"') && src[r.end..].starts_with('"');
+    let by = usize::from(quoted);
+    r.start - by <= offset && offset <= r.end + by
+}
+
+/// Whether `c` is part of a word, so a name beside it is not a whole one.
+fn joins(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
 /// `s` without quotes, its trailing whitespace trimmed.

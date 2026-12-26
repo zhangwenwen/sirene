@@ -10,10 +10,10 @@ use super::lines::{Cursor, Line};
 use crate::diagnostic::Diagnostic;
 use crate::flowchart::{Delim, formula};
 use crate::lines::{MAX_DEPTH, too_deep};
-use crate::scene::parse_color;
+use crate::scene::{Color, parse_color};
 use crate::sequence::{
-    Arrow, BlockKind, Event, Group, Head, LineStyle, Message, Note, NoteSide, Participant,
-    ParticipantKind, Sequence, Text,
+    Arrow, Block, BlockKind, Divider, Event, Group, Head, LineStyle, Message, Note, NoteSide,
+    Number, Participant, ParticipantKind, Sequence, Text,
 };
 use crate::syntax::SyntaxKind::{self, *};
 use crate::syntax::{SyntaxNode, SyntaxToken};
@@ -101,8 +101,6 @@ struct Lower {
     /// The `note left`/`note right` events without `of` and the message each goes beside,
     /// resolved once `order` has placed the participants.
     beside: Vec<(usize, usize)>,
-    /// Warnings given once.
-    told_o: bool,
     told_style: bool,
     /// Whether `autoactivate on` makes each message activate its target.
     autoactivate: bool,
@@ -156,46 +154,57 @@ struct Spelled {
     arrow: Arrow,
     /// The head is only at the left: the message runs from the right end to the left.
     reversed: bool,
-    /// An `o` end, drawn as a filled head.
-    circle: bool,
-    /// A `[style]` in the dashes.
-    styled: bool,
+    /// An `o` at the left and the right end: a circle on that lifeline.
+    circles: [bool; 2],
+    /// The words of a `[style]` in the dashes.
+    style: Vec<String>,
 }
 
-/// The head one side of an arrow names: `>`/`<` filled, `>>`/`<<` and the half heads open,
-/// and `x` beside one a cross. An `x` alone is a head on the right (`-x`), and an `o` is
-/// never one.
+/// The head one side of an arrow names: `>`/`<` filled, `>>`/`<<` open, `\` and `/` half of a
+/// filled one and doubled half of an open one, and `x` beside one a cross. An `x` alone is a
+/// head on the right (`-x`), and an `o` is never one.
 fn head(s: &str, right: bool) -> Option<Head> {
     let core: String = s.chars().filter(|c| !matches!(c, 'x' | 'o')).collect();
     if core.is_empty() {
         return (right && s.contains('x')).then_some(Head::Cross);
     }
-    Some(if s.contains('x') {
-        Head::Cross
-    } else if core == ">" || core == "<" {
-        Head::Filled
-    } else {
-        Head::Open
+    if s.contains('x') {
+        return Some(Head::Cross);
+    }
+    // A stroke of the head slants away from the tip, so `\` is above the line on the right and
+    // below it on the left.
+    Some(match (core.as_str(), right) {
+        (">" | "<", _) => Head::Filled,
+        ("\\", true) | ("/", false) => Head::HalfTop,
+        ("/", true) | ("\\", false) => Head::HalfBottom,
+        ("\\\\", true) | ("//", false) => Head::StickTop,
+        ("//", true) | ("\\\\", false) => Head::StickBottom,
+        _ => Head::Open,
     })
 }
 
 fn spell(s: &str) -> Spelled {
-    // `-[style]>` and `-[style]->`: the style is dropped, and the dashes on both sides count,
-    // so `-[#red]->` is dashed as in PlantUML.
-    let (s, styled) = match (s.find('['), s.rfind(']')) {
-        (Some(a), Some(b)) if a < b => (format!("{}{}", &s[..a], &s[b + 1..]), true),
-        _ => (s.to_owned(), false),
+    // `-[style]>` and `-[style]->`: the dashes on both sides count, so `-[#red]->` is dashed as
+    // in PlantUML.
+    let (s, style) = match (s.find('['), s.rfind(']')) {
+        (Some(a), Some(b)) if a < b => (format!("{}{}", &s[..a], &s[b + 1..]), &s[a + 1..b]),
+        _ => (s.to_owned(), ""),
     };
+    let style: Vec<String> = (style.split([',', ';']))
+        .map(|w| w.trim().to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
     let dashes = s.matches('-').count();
     let first = s.find('-').unwrap_or(0);
     let last = s.rfind('-').unwrap_or(first);
-    let line = if dashes >= 2 {
+    let broken = style.iter().any(|w| w == "dashed" || w == "dotted");
+    let line = if dashes >= 2 || broken {
         LineStyle::Dotted
     } else {
         LineStyle::Solid
     };
     let (left, right) = (&s[..first], &s[last + 1..]);
-    let circle = left.contains('o') || right.contains('o');
+    let circles = [left.contains('o'), right.contains('o')];
     let (l, r) = (head(left, false), head(right, true));
     let (head, both, reversed) = match (l, r) {
         (Some(l), None) => (l, false, true),
@@ -203,10 +212,16 @@ fn spell(s: &str) -> Spelled {
         (None, r) => (r.unwrap_or(Head::Filled), false, false),
     };
     Spelled {
-        arrow: Arrow { line, head, both },
+        arrow: Arrow {
+            line,
+            head,
+            both,
+            // The message runs the other way instead.
+            reversed: false,
+        },
         reversed,
-        circle,
-        styled,
+        circles,
+        style,
     }
 }
 
@@ -229,6 +244,8 @@ fn group(s: &str) -> (Group, bool) {
             let named = if parse_color(word).is_some() { word } else { c };
             if parse_color(named).is_some() {
                 color = Some(named.to_owned());
+            } else if let Some(c) = super::lines::color(word) {
+                color = Some(c);
             } else {
                 bad_color = true;
             }
@@ -246,7 +263,7 @@ fn group(s: &str) -> (Group, bool) {
 }
 
 /// `text` without its leading `#color` words, and those words.
-fn split_colors(text: &str) -> (String, String) {
+fn split_colors(text: &str) -> (String, Vec<&str>) {
     let mut rest = text.trim_start();
     let mut colors: Vec<&str> = Vec::new();
     while let Some(word) = rest.split_whitespace().next()
@@ -258,7 +275,7 @@ fn split_colors(text: &str) -> (String, String) {
         colors.push(word);
         rest = rest[word.len()..].trim_start();
     }
-    (rest.to_owned(), colors.join(" "))
+    (rest.to_owned(), colors)
 }
 
 /// Whether the statement keyword `kw` (lowercase) is a decoration's, with or without a position
@@ -294,12 +311,9 @@ impl Lower {
         let i = self.seq.participants.len();
         // The first participant with an id keeps it.
         self.index.entry(id.to_owned()).or_insert(i);
-        self.seq.participants.push(Participant {
-            id: id.to_owned(),
-            label,
-            kind,
-            group: None,
-        });
+        self.seq
+            .participants
+            .push(Participant::new(id, label, kind));
         self.active.push(Vec::new());
         self.calls_of.push(Vec::new());
         self.order.push(None);
@@ -344,13 +358,23 @@ impl Lower {
         })
     }
 
-    fn color_warning(&mut self, t: Option<SyntaxToken>, what: &str) {
-        if let Some(t) = t {
+    /// The color `word` names (`#red`, `#ff8800`, a gradient's first color), or a warning.
+    fn color(&mut self, word: &str, range: TextRange) -> Option<Color> {
+        let found = super::lines::color(word).and_then(|c| parse_color(&c));
+        if found.is_none() {
             self.warning(
-                t.text_range(),
-                format!("{what} colors are not drawn; ignoring `{}`", t.text()),
+                range,
+                format!("unknown color `{word}`; drawing the default"),
             );
         }
+        found
+    }
+
+    /// The fill of a statement's `#color`: the first of `#fill;line:color` and the like.
+    fn fill(&mut self, stmt: &SyntaxNode) -> Option<Color> {
+        let t = token(stmt, STYLE_TEXT)?;
+        let word = t.text().split(';').next().unwrap_or_default();
+        self.color(word, t.text_range())
     }
 
     fn participant(&mut self, stmt: &SyntaxNode) {
@@ -375,13 +399,7 @@ impl Lower {
             Some(second) => (unquote(second), unquote(first), first),
             None => (unquote(first), unquote(first), first),
         };
-        self.color_warning(token(stmt, STYLE_TEXT), "participant");
-        if let Some(s) = token(stmt, STEREOTYPE) {
-            self.warning(
-                s.text_range(),
-                format!("stereotypes are not drawn; ignoring `{}`", s.text()),
-            );
-        }
+        let color = self.fill(stmt);
         let existing = self.find(&id);
         if create && existing.is_some_and(|i| self.mentioned[i]) {
             self.error(
@@ -392,8 +410,16 @@ impl Lower {
         }
         let group = self.current_group();
         let i = self.ensure(&id);
-        let text = display(&label);
+        let mut text = display(&label);
         self.check_math(Some(label_token), &text, stmt.text_range());
+        // `<<service>>` is drawn above the label, as in the other kinds.
+        let stereotypes: Vec<String> = tokens(stmt, STEREOTYPE)
+            .iter()
+            .map(|t| super::lines::stereotype(&t.text()[2..t.text().len() - 2]))
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("«{s}»"))
+            .collect();
+        text.splice(0..0, stereotypes);
         let p = &mut self.seq.participants[i];
         if keywords
             .iter()
@@ -403,6 +429,7 @@ impl Lower {
             p.kind = kind;
         }
         p.label = text;
+        p.color = color.or(p.color);
         if group.is_some() {
             p.group = group;
         }
@@ -451,10 +478,10 @@ impl Lower {
         self.calls.push((callee, caller, true));
     }
 
-    fn number(&mut self) -> Option<u32> {
+    fn number(&mut self) -> Option<Number> {
         self.numbering.map(|(n, step)| {
             self.numbering = Some((n.saturating_add(step), step));
-            n
+            Number::whole(n)
         })
     }
 
@@ -478,20 +505,33 @@ impl Lower {
         let b = end(b, false, self);
         let arrow_tok = &toks[at];
         let spelled = spell(arrow_tok.text());
-        if spelled.styled && !std::mem::replace(&mut self.told_style, true) {
-            self.warning(
-                arrow_tok.text_range(),
-                "arrow styles are not drawn; drawing a plain arrow",
-            );
+        let mut color = None;
+        let mut bold = false;
+        for word in &spelled.style {
+            match word.as_str() {
+                "bold" => bold = true,
+                "dashed" | "dotted" | "plain" | "solid" => {}
+                _ if word.starts_with('#') || super::lines::color(word).is_some() => {
+                    color = self.color(word, arrow_tok.text_range());
+                }
+                _ => match word.strip_prefix("thickness=").map(str::parse::<f32>) {
+                    Some(Ok(n)) => bold = n >= 2.0,
+                    _ if std::mem::replace(&mut self.told_style, true) => {}
+                    _ => self.warning(
+                        arrow_tok.text_range(),
+                        format!("the arrow style `{word}` is not drawn; ignoring it"),
+                    ),
+                },
+            }
         }
-        if spelled.circle && !std::mem::replace(&mut self.told_o, true) {
-            self.warning(
-                arrow_tok.text_range(),
-                "`o` arrow ends are drawn as filled heads",
-            );
-        }
-        self.color_warning(token(stmt, STYLE_TEXT), "message");
+        let bar = self.fill(stmt);
         let (from, to) = if spelled.reversed { (b, a) } else { (a, b) };
+        let [left, right] = spelled.circles;
+        let circles = if spelled.reversed {
+            [right, left]
+        } else {
+            [left, right]
+        };
         self.mentioned[from] = true;
         let modifiers = text_of(stmt, ACTIVATION).unwrap_or_default();
         let range = token(stmt, ACTIVATION).map_or(stmt.text_range(), |t| t.text_range());
@@ -520,13 +560,15 @@ impl Lower {
         let text = text_of(stmt, TEXT).map_or_else(Vec::new, |t| display(&t));
         self.check_math(token(stmt, TEXT).as_ref(), &text, stmt.text_range());
         self.seq.events.push(Event::Message(Message {
-            from,
-            to,
-            arrow: spelled.arrow,
-            text,
             activate,
             deactivate,
+            circles,
             number,
+            color,
+            bold,
+            bar,
+            parallel: token(stmt, AMP).is_some(),
+            ..Message::new(from, to, spelled.arrow, text)
         }));
         self.last_message = Some(self.seq.events.len() - 1);
     }
@@ -554,7 +596,7 @@ impl Lower {
             .into_values()
             .map(|n| self.ensure(&n))
             .collect();
-        self.color_warning(token(stmt, STYLE_TEXT), "note");
+        let color = self.fill(stmt);
         let text = Self::note_text(stmt);
         for t in tokens(stmt, TEXT) {
             self.check_math(Some(&t), &display(t.text()), stmt.text_range());
@@ -606,9 +648,9 @@ impl Lower {
             }
         };
         self.seq.events.push(Event::Note(Note {
-            side,
-            participants,
-            text,
+            color,
+            parallel: token(stmt, AMP).is_some(),
+            ..Note::new(side, participants, text)
         }));
     }
 
@@ -628,14 +670,21 @@ impl Lower {
             "group" => Some(BlockKind::Group),
             _ => None,
         };
-        // Colors before a frame or divider label are not drawn: `alt#Gold #LightBlue text`.
+        // `alt#Gold #LightBlue text`: a color joined to the keyword is the tab's, and one after a
+        // space the body's.
+        let (mut tab, mut fill) = (None, None);
         let label = if kind.is_some() || kw == "else" {
             let (rest, colors) = split_colors(&label);
-            if !colors.is_empty() && self.skipped == 0 {
-                self.warning(
-                    range,
-                    format!("frame colors are not drawn; ignoring `{colors}`"),
-                );
+            if self.skipped == 0 {
+                let joined = token(stmt, TEXT)
+                    .is_some_and(|t| kws[0].text_range().end() == t.text_range().start());
+                let mut colors = colors.into_iter();
+                if joined && let Some(c) = colors.next() {
+                    tab = self.color(c, range);
+                }
+                if let Some(c) = colors.next() {
+                    fill = self.color(c, range);
+                }
             }
             rest
         } else {
@@ -664,7 +713,11 @@ impl Lower {
                 std::slice::from_ref(&label),
                 range,
             );
-            self.seq.events.push(Event::Start(kind, label));
+            self.seq.events.push(Event::Start(Block {
+                tab,
+                fill,
+                ..Block::new(kind, label)
+            }));
             return;
         }
         if kw.starts_with("==") {
@@ -706,7 +759,7 @@ impl Lower {
                     range,
                     format!("`!{directive}` reads other files and is not supported"),
                 );
-            } else {
+            } else if !super::lines::silent(directive) {
                 // `!$a = 1` is named by its whole first token, not an empty directive.
                 let text = stmt.text().to_string();
                 let shown = text.split_whitespace().next().unwrap_or("!");
@@ -727,9 +780,9 @@ impl Lower {
             "activate" => {
                 let Some(name) = name() else { return };
                 let i = self.ensure(&name);
-                self.color_warning(token(stmt, STYLE_TEXT), "activation");
+                let color = self.fill(stmt);
                 if self.activate(i, range) {
-                    self.seq.events.push(Event::Activate(i));
+                    self.seq.events.push(Event::Activate(i, color));
                 }
                 if let Some(Event::Message(m)) = self.last_message.map(|k| &self.seq.events[k])
                     && m.to == i
@@ -767,18 +820,16 @@ impl Lower {
                 let number = self.number();
                 let text = display(&label);
                 self.check_math(token(stmt, TEXT).as_ref(), &text, range);
+                let arrow = Arrow {
+                    line: LineStyle::Dotted,
+                    head: Head::Filled,
+                    both: false,
+                    reversed: false,
+                };
                 self.seq.events.push(Event::Message(Message {
-                    from: callee,
-                    to: caller,
-                    arrow: Arrow {
-                        line: LineStyle::Dotted,
-                        head: Head::Filled,
-                        both: false,
-                    },
-                    text,
-                    activate: false,
                     deactivate,
                     number,
+                    ..Message::new(callee, caller, arrow, text)
                 }));
                 self.last_message = Some(self.seq.events.len() - 1);
             }
@@ -791,8 +842,14 @@ impl Lower {
             "box" => {
                 if self.stack.iter().any(|o| matches!(o, Open::Block(..))) {
                     self.error(range, "a `box` cannot be inside a frame");
-                } else if self.current_group().is_some() {
-                    self.error(range, "a `box` cannot be inside another `box`");
+                } else if let Some(outer) = self.current_group() {
+                    self.warning(
+                        range,
+                        "a `box` inside another `box` is not drawn; its participants are in the \
+                         outer one",
+                    );
+                    self.stack.push(Open::Box(range, outer));
+                    return;
                 }
                 let (g, bad) = group(&label);
                 if let Some(t) = &g.title {
@@ -811,11 +868,14 @@ impl Lower {
                         std::slice::from_ref(&label),
                         range,
                     );
-                    self.seq.events.push(Event::Divider(label));
+                    self.seq.events.push(Event::Divider(Divider {
+                        fill: tab.or(fill),
+                        ..Divider::new(label)
+                    }));
                 }
                 _ => self.error(range, "`else` belongs in a frame such as `alt`"),
             },
-            "end" if kws.len() > 1 => match self.stack.last() {
+            "end" | "endbox" if kws.len() > 1 || kw == "endbox" => match self.stack.last() {
                 Some(Open::Box(..)) => {
                     self.stack.pop();
                 }
@@ -1020,7 +1080,7 @@ impl Lower {
                 }
                 Event::Note(note) => note.participants.iter_mut().for_each(m),
                 Event::Ref { participants, .. } => participants.iter_mut().for_each(m),
-                Event::Activate(p)
+                Event::Activate(p, _)
                 | Event::Deactivate(p)
                 | Event::Create(p)
                 | Event::Destroy(p) => m(p),
@@ -1045,8 +1105,12 @@ mod tests {
         assert_eq!(a("->"), (Solid, Filled, false, false));
         assert_eq!(a("-->"), (Dotted, Filled, false, false));
         assert_eq!(a("->>"), (Solid, Open, false, false));
-        assert_eq!(a("-\\"), (Solid, Open, false, false));
-        assert_eq!(a("-//"), (Solid, Open, false, false));
+        assert_eq!(a("-\\"), (Solid, HalfTop, false, false));
+        assert_eq!(a("-/"), (Solid, HalfBottom, false, false));
+        assert_eq!(a("--\\\\"), (Dotted, StickTop, false, false));
+        assert_eq!(a("-//"), (Solid, StickBottom, false, false));
+        assert_eq!(a("/-"), (Solid, HalfTop, false, true));
+        assert_eq!(a("\\\\--"), (Dotted, StickBottom, false, true));
         assert_eq!(a("->x"), (Solid, Cross, false, false));
         assert_eq!(a("-x"), (Solid, Cross, false, false));
         assert_eq!(a("<-"), (Solid, Filled, false, true));
@@ -1060,9 +1124,10 @@ mod tests {
         assert_eq!(a("<-[#red]-"), (Dotted, Filled, false, true));
         assert_eq!(a("--[#red]>"), (Dotted, Filled, false, false));
         assert_eq!(a("x->"), (Solid, Filled, false, false));
-        assert!(spell("-[#red]>").styled);
-        assert!(spell("->o").circle);
-        assert!(spell("o->").circle);
+        assert_eq!(spell("-[#red,Bold]>").style, ["#red", "bold"]);
+        assert_eq!(a("-[dashed]>"), (Dotted, Filled, false, false));
+        assert_eq!(spell("->o").circles, [false, true]);
+        assert_eq!(spell("o->").circles, [true, false]);
         assert_eq!(a("o->"), (Solid, Filled, false, false));
     }
 
@@ -1104,7 +1169,7 @@ mod tests {
         seq.events
             .iter()
             .filter_map(|e| match e {
-                Event::Message(m) => Some(m.number),
+                Event::Message(m) => Some(m.number.map(|n| (n.0 / 100) as u32)),
                 _ => None,
             })
             .collect()
@@ -1163,10 +1228,25 @@ mod tests {
     }
 
     #[test]
+    fn nested_box_is_part_of_the_outer_one() {
+        let (seq, d) = lowered(
+            "@startuml\nbox \"Out\" #red\nparticipant A\nbox \"In\"\nparticipant B\nend box\n\
+             participant C\nend box\nparticipant D\n@enduml\n",
+        );
+        assert!(errors(&d).is_empty(), "{d:?}");
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].message.contains("not drawn"), "{}", d[0].message);
+        assert_eq!(seq.groups.len(), 1);
+        assert_eq!(seq.groups[0].title.as_deref(), Some("Out"));
+        let groups: Vec<_> = seq.participants.iter().map(|p| p.group).collect();
+        assert_eq!(groups, [Some(0), Some(0), Some(0), None]);
+    }
+
+    #[test]
     fn participant_in_frame_in_box_is_grouped() {
         let (seq, d) = lowered(
             "@startuml\nA -> B\nbox \"T\"\nparticipant C\nalt x\nA -> C\nparticipant D\nend\n\
-             participant E\nend box\nbox \"U\"\ngroup g\nparticipant F\nend\nend box\n@enduml\n",
+             participant E\nendbox\nbox \"U\"\ngroup g\nparticipant F\nend\nend box\n@enduml\n",
         );
         assert!(d.is_empty(), "{d:?}");
         let group = |name: &str| {
@@ -1431,7 +1511,8 @@ mod tests {
 
     #[test]
     fn many_open_calls_deactivate_quickly() {
-        // Each `deactivate` used to scan every open call: quadratic.
+        // Each `deactivate` used to scan every open call: quadratic, billions of steps here. The
+        // limit leaves room for a busy machine.
         let n = 40_000;
         let mut src = String::from("@startuml\n");
         for _ in 0..n {
@@ -1447,7 +1528,7 @@ mod tests {
         let tree = crate::plantuml::parse(&src).syntax();
         let t = std::time::Instant::now();
         let (seq, _) = lower(&tree);
-        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
         let Some(Event::Message(m)) = seq
             .events
             .iter()

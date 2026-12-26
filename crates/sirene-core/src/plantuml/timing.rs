@@ -59,7 +59,7 @@ fn clock_time(s: &str) -> Option<f64> {
         let p: Vec<&str> = s.split('/').collect();
         let [y, m, d] = p[..] else { return None };
         let (y, m, d) = (int(y)?, int(m)?, int(d)?);
-        if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        if !(1..=12).contains(&m) || !(1..=crate::gantt::time::days_in_month(y, m)).contains(&d) {
             return None;
         }
         return Some(days(y, m, d) as f64 * 86_400.0);
@@ -241,6 +241,21 @@ impl Lower {
                         )),
                     }
                     i += 4;
+                }
+                // `analog "Label" between 0 and 5 as ID`: PlantUML's own order.
+                ("as", _) => {
+                    let id = words.get(i + 1).map(|w| lines::unquote(w));
+                    match id.filter(|id| !id.is_empty()) {
+                        Some(id) => s.id = id.to_owned(),
+                        None => {
+                            self.d.push(Diagnostic::new(
+                                line.range_of(words[i]),
+                                "expected a signal id after `as`",
+                            ));
+                            break;
+                        }
+                    }
+                    i += 2;
                 }
                 _ => {
                     self.d.push(Diagnostic::new(
@@ -737,6 +752,18 @@ mod tests {
         assert_eq!(clock_time("100"), None);
     }
 
+    #[test]
+    fn a_date_past_the_months_end_is_not_a_moment() {
+        assert_eq!(clock_time("2019/02/30"), None);
+        assert_eq!(clock_time("2019/02/29"), None);
+        assert_eq!(clock_time("2019/04/31"), None);
+        assert!(clock_time("2020/02/29").is_some());
+        assert!(clock_time("2019/03/31").is_some());
+        let (_, d) =
+            lower_src("robust \"Web\" as WB\n@2019/02/30\nWB is Idle\n@2019/03/02\nWB is Busy");
+        assert!(!d.is_empty(), "{d:?}");
+    }
+
     fn lower_src(body: &str) -> (Timing, Vec<String>) {
         let src = format!("@startuml\n{body}\n@enduml\n");
         let (diagram, d) = super::super::parse(&src).lower();
@@ -782,6 +809,35 @@ mod tests {
             d,
             ["expected `between LOW and HIGH`, numbers within +-1e15"]
         );
+    }
+
+    #[test]
+    fn analog_id_after_the_range() {
+        // plantuml.com/timing-diagram, "Scaling analog signal".
+        let (t, d) =
+            lower_src("analog \"Analog\" between 350 and 450 as A\n@0\nA is 360\n@10\nA is 440");
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(t.signals[0].id, "A");
+        assert_eq!(t.signals[0].label, "Analog");
+        assert_eq!(t.signals[0].scale, Some((350.0, 450.0)));
+        assert_eq!(t.signals[0].changes.len(), 2);
+        let (t, d) =
+            lower_src("analog \"VCC\" between -4.5 and 6.5 as VCC\nclock \"C\" with period 2 as C");
+        assert!(d.is_empty(), "{d:?}");
+        let ids: Vec<&str> = t.signals.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["VCC", "C"]);
+        let (_, d) = lower_src("analog a between 1 and 2 as");
+        assert_eq!(d, ["expected a signal id after `as`"]);
+    }
+
+    #[test]
+    fn has_with_many_states_is_linear() {
+        let states = vec!["a"; 64_000].join(",");
+        let start = std::time::Instant::now();
+        let (t, d) = lower_src(&format!("concise R\nR has {states},b\n@0\nR is a"));
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert!(d.is_empty(), "{d:?}");
+        assert_eq!(t.signals[0].states.len(), 2);
     }
 
     #[test]

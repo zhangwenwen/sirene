@@ -3,26 +3,71 @@
 //! is the expanded text plus a map from it back to the source, so a diagnostic on an expanded line
 //! is reported where the user wrote the directive or call that produced it (PPRE-2).
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use rowan::{TextRange, TextSize};
 
 use crate::diagnostic::Diagnostic;
 
-/// How deep calls nest (PPRE-3).
+/// How deep calls, define expansions, includes, and `!while` loops nest in total (PPRE-3).
 const MAX_DEPTH: usize = 64;
-/// How many expressions may be evaluated inside one another.
-const MAX_NEST: usize = 256;
+/// How deep expressions nest in total: each evaluated expression or argument, `(`, and unary
+/// operator is a level, across calls (PPRE-3). It keeps the recursion in a small stack.
+const MAX_NEST: usize = 64;
+const NEST_LIMIT: &str = "expressions nest more than 64 deep";
 /// How many `!while` iterations a document runs in total (PPRE-3).
 const MAX_ITERATIONS: usize = 10_000;
-/// The most function and procedure calls in a document.
+/// The most function and procedure calls in a document (PPRE-3).
 const MAX_CALLS: usize = 100_000;
+/// The most define expansions and `!includedef` runs in a document (PPRE-3).
+const MAX_EXPANSIONS: usize = 100_000;
 /// How long the expanded text may be (PPRE-3).
 const MAX_OUTPUT: usize = 16 << 20;
+/// How much text variables, arguments, and partial results hold at once (PPRE-3).
+const MAX_HELD: usize = 64 << 20;
+const HELD_LIMIT: &str = "the preprocessor holds more than 64 MiB of text";
+/// How much text `+`, comparisons, and builtins copy or read in total (PPRE-3).
+const MAX_WORK: usize = 256 << 20;
+const WORK_LIMIT: &str = "the preprocessor copies or compares more than 256 MiB of text";
 
-/// Builtins that read the environment, which sirene does not evaluate.
-const ENVIRONMENT: [&str; 5] = ["getenv", "load_json", "dirpath", "filename", "file_exists"];
+/// Builtins that read the environment or the clock, which sirene does not evaluate.
+const ENVIRONMENT: [&str; 7] = [
+    "getenv",
+    "load_json",
+    "dirpath",
+    "filename",
+    "file_exists",
+    "date",
+    "now",
+];
+
+/// The builtins sirene evaluates.
+const BUILTINS: [&str; 21] = [
+    "true",
+    "false",
+    "newline",
+    "n",
+    "breakline",
+    "strlen",
+    "strpos",
+    "chr",
+    "ord",
+    "mod",
+    "dec2hex",
+    "hex2dec",
+    "boolval",
+    "upper",
+    "lower",
+    "string",
+    "intval",
+    "not",
+    "substr",
+    "variable_exists",
+    "function_exists",
+];
 
 /// A document after expansion.
 #[derive(Debug, Clone)]
@@ -89,14 +134,30 @@ impl Expansion {
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
     Int(i64),
-    Str(String),
+    /// Shared, so reading a variable or passing an argument does not copy the text.
+    Str(Rc<String>),
 }
 
 impl Value {
-    fn text(&self) -> String {
+    fn str(s: impl Into<String>) -> Value {
+        Value::Str(Rc::new(s.into()))
+    }
+
+    fn empty() -> Value {
+        Value::str(String::new())
+    }
+
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Value::Int(n) => Cow::Owned(n.to_string()),
+            Value::Str(s) => Cow::Borrowed(s.as_str()),
+        }
+    }
+
+    fn into_text(self) -> String {
         match self {
             Value::Int(n) => n.to_string(),
-            Value::Str(s) => s.clone(),
+            Value::Str(s) => Rc::unwrap_or_clone(s),
         }
     }
 
@@ -110,12 +171,22 @@ impl Value {
     fn truthy(&self) -> bool {
         match self {
             Value::Int(n) => *n != 0,
-            Value::Str(s) => !(s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false")),
+            Value::Str(s) => {
+                !(s.is_empty() || s.as_str() == "0" || s.eq_ignore_ascii_case("false"))
+            }
         }
     }
 
     fn flag(b: bool) -> Value {
         Value::Int(i64::from(b))
+    }
+
+    /// The bytes of text the value holds (MAX_HELD).
+    fn size(&self) -> usize {
+        match self {
+            Value::Int(_) => 0,
+            Value::Str(s) => s.len(),
+        }
     }
 }
 
@@ -150,6 +221,8 @@ struct Line {
     full: Range<usize>,
     /// The line without surrounding whitespace.
     trimmed: Range<usize>,
+    /// The line is in a `/' ... '/` comment, which is not evaluated.
+    comment: bool,
 }
 
 /// What running a block of lines ended with.
@@ -163,12 +236,19 @@ struct Branch {
     active: bool,
     /// A branch ran, or the `!if` is inside a skipped one.
     done: bool,
+    /// The `!if` line.
+    at: Range<usize>,
 }
 
-/// Expands the preprocessor lines of `src`; `None` when it has none.
+/// Expands the preprocessor lines of `src`; `None` when it has none, or when its only `%name(...)`
+/// calls in text leave every line as written with nothing to report.
 pub(crate) fn expand(src: &str) -> Option<Expansion> {
-    let lines = split(src);
-    if !lines.iter().any(|l| starts_preprocessing(l.text.trim())) {
+    let (lines, sprite) = without_sprites(split(src));
+    let directives = lines
+        .iter()
+        .any(|l| !l.comment && starts_preprocessing(l.text.trim()));
+    if !directives && sprite.is_none() && !lines.iter().any(|l| !l.comment && builtin_call(&l.text))
+    {
         return None;
     }
     let mut pre = Pre {
@@ -180,23 +260,85 @@ pub(crate) fn expand(src: &str) -> Option<Expansion> {
         out: String::new(),
         segments: Vec::new(),
         diagnostics: Vec::new(),
+        reported: HashSet::new(),
         depth: 0,
         iterations: 0,
         calls: 0,
+        expansions: 0,
+        held: 0,
         quiet: 0,
         nest: 0,
+        work: 0,
         stopped: false,
+        unclosed_if: false,
     };
+    if let Some(at) = &sprite {
+        pre.diagnostics
+            .push(Diagnostic::warning(range(at), "sprites are not drawn"));
+    }
     let (main, had_blocks) = pre.take_blocks(lines);
     let only_definitions = had_blocks && main.iter().all(|l| l.text.trim().is_empty());
     pre.exec(&main, None);
     pre.close_after_stop(&main);
+    if !directives
+        && sprite.is_none()
+        && pre.diagnostics.is_empty()
+        && pre.segments.iter().all(|s| s.verbatim)
+    {
+        return None;
+    }
     Some(Expansion {
         text: pre.out,
         diagnostics: pre.diagnostics,
         only_definitions,
         segments: pre.segments,
     })
+}
+
+/// `lines` without the ones that define sprites, and where the first definition starts.
+fn without_sprites(lines: Vec<Line>) -> (Vec<Line>, Option<Range<usize>>) {
+    let mut first = None;
+    let mut closer: Option<&str> = None;
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let t = line.text.trim();
+        if let Some(end) = closer {
+            if (end == "}" && t == end) || (end != "}" && t.contains(end)) {
+                closer = None;
+            }
+            continue;
+        }
+        let Some(data) = (!line.comment).then(|| sprite(t)).flatten() else {
+            out.push(line);
+            continue;
+        };
+        first.get_or_insert(line.trimmed.clone());
+        if data.starts_with("<svg") && !data.contains("</svg>") {
+            closer = Some("</svg>");
+        } else if data.ends_with('{') {
+            closer = Some("}");
+        }
+    }
+    (out, first)
+}
+
+/// What a `sprite $name DATA` line defines the sprite as: `[48x48/16] {`, `<svg ...>`, or a path.
+fn sprite(t: &str) -> Option<&str> {
+    let (word, rest) = t.split_once(char::is_whitespace)?;
+    if !word.eq_ignore_ascii_case("sprite") {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let name = rest.strip_prefix('$').unwrap_or(rest);
+    let n = name
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        .unwrap_or(name.len());
+    let data = name[n..].trim_start();
+    let defines = data.starts_with(['[', '<', '#'])
+        || data.starts_with(|c: char| c == ':' && data[1..].contains(':'))
+        || data.ends_with('{')
+        || (data.contains(['/', '.']) && !data.contains(char::is_whitespace));
+    (n > 0 && name[..n].starts_with(char::is_alphanumeric) && defines).then_some(data)
 }
 
 /// Whether a line starts preprocessing: a directive or a `$variable` assignment.
@@ -206,16 +348,44 @@ fn starts_preprocessing(t: &str) -> bool {
         || definition_id(t).is_some()
 }
 
+/// Whether a line holds a `%name(` builtin call, which text expansion evaluates.
+fn builtin_call(line: &str) -> bool {
+    line.match_indices('%').any(|(i, _)| {
+        let rest = &line[i + 1..];
+        let n = rest.find(|c: char| !is_ident(c)).unwrap_or(rest.len());
+        n > 0 && rest[n..].starts_with('(')
+    })
+}
+
 fn split(src: &str) -> Vec<Line> {
     let mut at = 0;
+    // Inside a `/' ... '/` comment that started on an earlier line.
+    let mut in_comment = false;
     src.split_inclusive('\n')
         .map(|raw| {
             let text = raw.trim_end_matches(['\n', '\r']);
+            let t = text.trim();
+            let comment = if in_comment {
+                in_comment = !t.contains("'/");
+                true
+            } else if let Some(body) = t.strip_prefix("/'") {
+                match body.find("'/") {
+                    // A one-line comment with code after it is read as code.
+                    Some(i) => body[i + 2..].trim().is_empty(),
+                    None => {
+                        in_comment = true;
+                        true
+                    }
+                }
+            } else {
+                false
+            };
             let lead = text.len() - text.trim_start().len();
             let line = Line {
                 text: text.to_owned(),
                 full: at..at + raw.len(),
-                trimmed: at + lead..at + lead + text.trim().len(),
+                trimmed: at + lead..at + lead + t.len(),
+                comment,
             };
             at += raw.len();
             line
@@ -283,6 +453,66 @@ fn parse_args(text: &str, open: usize) -> Option<(Vec<String>, usize)> {
     None
 }
 
+/// The calls of one text, so that a line of unclosed `name(` openers is read in linear time.
+/// After a call fails to close, the scan that found it records where each later `(` it saw
+/// outside quotes closes, and later calls are looked up instead of scanned again.
+#[derive(Default)]
+struct Openers {
+    /// The `(` positions after the first unclosed call, and their closing `)`.
+    after_unclosed: Option<HashMap<usize, Option<usize>>>,
+}
+
+impl Openers {
+    /// `parse_args` for the `(` at `open`, scanning the rest of the text at most once in all.
+    fn args(&mut self, text: &str, open: usize) -> Option<(Vec<String>, usize)> {
+        if let Some(known) = &self.after_unclosed {
+            // An opener the failed scan saw inside quotes is left as written.
+            known.get(&open).copied().flatten()?;
+            return parse_args(text, open);
+        }
+        let found = parse_args(text, open);
+        if found.is_none() {
+            self.after_unclosed = Some(closers(text, open));
+        }
+        found
+    }
+}
+
+/// Where each `(` from `open` on closes, with `parse_args`'s rules for quotes and brackets.
+fn closers(text: &str, open: usize) -> HashMap<usize, Option<usize>> {
+    let mut found = HashMap::new();
+    let mut stack: Vec<(usize, char)> = Vec::new();
+    let mut quote = None;
+    let Some(rest) = text.get(open..) else {
+        return found;
+    };
+    for (i, c) in rest.char_indices() {
+        let i = open + i;
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' | '[' | '{' => {
+                stack.push((i, c));
+                if c == '(' {
+                    found.insert(i, None);
+                }
+            }
+            ')' | ']' | '}' => {
+                if let Some((at, '(')) = stack.pop() {
+                    found.insert(at, Some(i));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// The lowercase directive name of a trimmed line (`if` for `!if (x)`).
 fn directive(t: &str) -> Option<String> {
     let rest = t.strip_prefix('!')?;
@@ -318,14 +548,25 @@ struct Pre<'a> {
     out: String,
     segments: Vec<Segment>,
     diagnostics: Vec<Diagnostic>,
+    /// Diagnostics a loop or a repeated call would report again: range and message.
+    reported: HashSet<(usize, usize, String)>,
+    /// How deep calls, define expansions, includes, and `!while` loops are (MAX_DEPTH).
     depth: usize,
     iterations: usize,
     calls: usize,
+    /// Define expansions and includes so far (MAX_EXPANSIONS).
+    expansions: usize,
+    /// The bytes of text held by variables and by values being evaluated (MAX_HELD).
+    held: usize,
     /// Above zero while a function runs: its text lines are not output.
     quiet: usize,
-    /// How many expressions are being evaluated inside one another.
+    /// How deep expressions are (MAX_NEST).
     nest: usize,
+    /// The bytes of text copied or compared so far (MAX_WORK).
+    work: usize,
     stopped: bool,
+    /// The document ended inside an `!if`.
+    unclosed_if: bool,
 }
 
 fn range(r: &Range<usize>) -> TextRange {
@@ -338,12 +579,78 @@ impl Pre<'_> {
         self.diagnostics.push(Diagnostic::new(range(at), message));
     }
 
+    /// Reports a diagnostic once, however often its line runs.
+    fn once(&mut self, diagnostic: Diagnostic) {
+        let key = (
+            usize::from(diagnostic.range.start()),
+            usize::from(diagnostic.range.end()),
+            diagnostic.message.clone(),
+        );
+        if self.reported.insert(key) {
+            self.diagnostics.push(diagnostic);
+        }
+    }
+
     /// Reports a crossed limit once and stops expanding (PPRE-3).
     fn limit(&mut self, at: &Range<usize>, message: &str) {
         if !self.stopped {
             self.stopped = true;
             self.error(at, message);
         }
+    }
+
+    /// Enters a call, define expansion, include, or loop body; false past MAX_DEPTH.
+    fn deeper(&mut self, at: &Range<usize>, message: &str) -> bool {
+        if self.depth >= MAX_DEPTH {
+            self.limit(at, message);
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    /// Counts a define expansion or include; false past MAX_EXPANSIONS.
+    fn expanded(&mut self, at: &Range<usize>) -> bool {
+        self.expansions += 1;
+        if self.expansions > MAX_EXPANSIONS {
+            self.limit(
+                at,
+                "defines and includes are expanded more than 100,000 times",
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Counts `n` more bytes of held text; false past MAX_HELD.
+    fn charge(&mut self, n: usize) -> bool {
+        if self.held.saturating_add(n) > MAX_HELD {
+            return false;
+        }
+        self.held += n;
+        true
+    }
+
+    fn release(&mut self, n: usize) {
+        self.held = self.held.saturating_sub(n);
+    }
+
+    /// Counts `n` more bytes copied or compared; an error past MAX_WORK.
+    fn work(&mut self, n: usize) -> Result<(), Failure> {
+        self.work = self.work.saturating_add(n);
+        if self.work > MAX_WORK {
+            return Err(Failure::Limit(WORK_LIMIT.into()));
+        }
+        Ok(())
+    }
+
+    /// Enters an expression level; an error past MAX_NEST.
+    fn enter(&mut self) -> Result<(), Failure> {
+        if self.nest >= MAX_NEST {
+            return Err(Failure::Limit(NEST_LIMIT.into()));
+        }
+        self.nest += 1;
+        Ok(())
     }
 
     /// Takes the `@startdef` blocks out of `lines`; the rest is the document.
@@ -353,7 +660,12 @@ impl Pre<'_> {
         let mut had = false;
         for line in lines {
             let t = line.text.trim();
-            if let Some((id, body)) = open.as_mut() {
+            if line.comment {
+                match open.as_mut() {
+                    Some((_, body)) => body.push(line),
+                    None => main.push(line),
+                }
+            } else if let Some((id, body)) = open.as_mut() {
                 if t.get(.."@enddef".len())
                     .is_some_and(|p| p.eq_ignore_ascii_case("@enddef"))
                 {
@@ -403,10 +715,11 @@ impl Pre<'_> {
         });
     }
 
-    /// After a limit stopped the expansion, outputs the document's `@end` line, which the
-    /// expansion did not reach, so the stop is not also reported as a missing end.
+    /// After a limit stopped the expansion, or an unclosed `!if` hid the rest, outputs the
+    /// document's `@end` line, which the expansion did not reach, so the stop is not also
+    /// reported as a missing end.
     fn close_after_stop(&mut self, main: &[Line]) {
-        if !self.stopped {
+        if !(self.stopped || self.unclosed_if) {
             return;
         }
         let Some(end) = main.iter().rev().find(|l| {
@@ -453,9 +766,46 @@ impl Pre<'_> {
         top.get(name).or_else(|| self.scopes[0].get(name)).cloned()
     }
 
-    fn set_var(&mut self, name: &str, value: Value, global: bool) {
-        let i = if global { 0 } else { self.scopes.len() - 1 };
-        self.scopes[i].insert(name.to_owned(), value);
+    /// Sets a variable, charging its text to MAX_HELD; false past it.
+    fn set_var(&mut self, name: &str, value: Value, global: bool) -> bool {
+        let scope = if global {
+            self.scopes.first()
+        } else {
+            self.scopes.last()
+        };
+        let old = scope.and_then(|s| s.get(name)).map_or(0, Value::size);
+        self.release(old);
+        if !self.charge(value.size()) {
+            self.held += old;
+            return false;
+        }
+        let scope = if global {
+            self.scopes.first_mut()
+        } else {
+            self.scopes.last_mut()
+        };
+        if let Some(scope) = scope {
+            scope.insert(name.to_owned(), value);
+        }
+        true
+    }
+
+    /// Evaluates call arguments, holding their text; `None` past MAX_HELD, which is reported.
+    /// The caller releases the returned byte count.
+    fn values(&mut self, args: &[String], at: &Range<usize>) -> Option<(Vec<Value>, usize)> {
+        let mut values = Vec::with_capacity(args.len());
+        let mut held = 0;
+        for a in args {
+            let v = self.arg(a, at);
+            if !self.charge(v.size()) {
+                self.release(held);
+                self.limit(at, HELD_LIMIT);
+                return None;
+            }
+            held += v.size();
+            values.push(v);
+        }
+        Some((values, held))
     }
 
     /// Whether `name` is a define, a function, or a variable.
@@ -469,13 +819,21 @@ impl Pre<'_> {
     /// to their own source line.
     fn exec(&mut self, lines: &[Line], origin: Option<&Range<usize>>) -> Flow {
         let mut branches: Vec<Branch> = Vec::new();
+        // How many open branches are inactive, so `active` is O(1) however deep `!if`s nest.
+        let mut inactive = 0usize;
         let mut i = 0;
         while i < lines.len() && !self.stopped {
             let line = &lines[i];
             let t = line.text.trim();
             let at = origin.cloned().unwrap_or_else(|| line.trimmed.clone());
-            let active = branches.iter().all(|b| b.active);
+            let active = inactive == 0;
             i += 1;
+            if line.comment {
+                if active && self.quiet == 0 {
+                    self.emit_original(line, origin);
+                }
+                continue;
+            }
             let Some(name) = directive(t) else {
                 if active {
                     if t.starts_with('!') {
@@ -495,35 +853,38 @@ impl Pre<'_> {
                             "ifdef" => self.defined(args),
                             _ => !self.defined(args),
                         };
+                    inactive += usize::from(!on);
                     branches.push(Branch {
                         active: on,
                         done: on || !active,
+                        at: line.trimmed.clone(),
                     });
                 }
                 "elseif" => {
-                    let parent = branches.len().checked_sub(1);
-                    let Some(top) = parent else {
+                    let Some(skip) = branches.last().map(|b| b.done) else {
                         self.error(&at, "`!elseif` without `!if`");
                         continue;
                     };
-                    let skip = branches[top].done;
                     let on = !skip && self.condition(args, &at);
-                    let b = &mut branches[top];
-                    b.active = on;
-                    b.done |= on;
+                    if let Some(b) = branches.last_mut() {
+                        inactive = inactive + usize::from(b.active) - usize::from(on);
+                        b.active = on;
+                        b.done |= on;
+                    }
                 }
                 "else" => match branches.last_mut() {
                     Some(b) => {
-                        b.active = !b.done;
+                        let on = !b.done;
+                        inactive = inactive + usize::from(b.active) - usize::from(on);
+                        b.active = on;
                         b.done = true;
                     }
                     None => self.error(&at, "`!else` without `!if`"),
                 },
-                "endif" => {
-                    if branches.pop().is_none() {
-                        self.error(&at, "`!endif` without `!if`");
-                    }
-                }
+                "endif" => match branches.pop() {
+                    Some(b) => inactive -= usize::from(!b.active),
+                    None => self.error(&at, "`!endif` without `!if`"),
+                },
                 "define" | "definelong" => {
                     let long = name == "definelong";
                     if long {
@@ -550,9 +911,24 @@ impl Pre<'_> {
                         (name.clone(), args)
                     };
                     if kind == "function" || kind == "procedure" {
-                        let end = format!("!end{kind}");
-                        let (body, next) = collect(lines, i, &[end.as_str()]);
-                        i = next;
+                        // `!function $f($a) !return ...` is a whole function on one line.
+                        let (header, body) = match inline_return(header) {
+                            Some(n) => {
+                                let body = Line {
+                                    text: header[n..].to_owned(),
+                                    full: line.full.clone(),
+                                    trimmed: line.trimmed.clone(),
+                                    comment: false,
+                                };
+                                (&header[..n], vec![body])
+                            }
+                            None => {
+                                let end = format!("!end{kind}");
+                                let (body, next) = collect(lines, i, &[end.as_str()]);
+                                i = next;
+                                (header, body)
+                            }
+                        };
                         if active {
                             self.function(header, body, kind == "procedure", &at);
                         }
@@ -571,6 +947,10 @@ impl Pre<'_> {
                     };
                     let body = &lines[i..end];
                     i = end + 1;
+                    if !self.deeper(&at, "`!while` loops and calls nest more than 64 deep") {
+                        continue;
+                    }
+                    let mut flow = Flow::Next;
                     while self.condition(args, &at) && !self.stopped {
                         self.iterations += 1;
                         if self.iterations > MAX_ITERATIONS {
@@ -578,8 +958,13 @@ impl Pre<'_> {
                             break;
                         }
                         if let Flow::Return(v) = self.exec(body, origin) {
-                            return Flow::Return(v);
+                            flow = Flow::Return(v);
+                            break;
                         }
+                    }
+                    self.depth -= 1;
+                    if let Flow::Return(v) = flow {
+                        return Flow::Return(v);
                     }
                 }
                 "return" => {
@@ -620,6 +1005,15 @@ impl Pre<'_> {
                         self.text_line(line, origin);
                     }
                 }
+            }
+        }
+        if !self.stopped {
+            for b in branches {
+                self.once(Diagnostic::new(
+                    range(&b.at),
+                    "unclosed `!if`: expected `!endif`",
+                ));
+                self.unclosed_if = true;
             }
         }
         Flow::Next
@@ -665,12 +1059,14 @@ impl Pre<'_> {
                 && self.functions.get(name).is_some_and(|f| f.procedure)
                 && let Some((args, _)) = parse_args(t, n + 1)
             {
-                let values = args.iter().map(|a| self.arg(a, at)).collect();
-                self.call(name, values, at);
+                if let Some((values, held)) = self.values(&args, at) {
+                    self.release(held);
+                    self.call(name, values, at);
+                }
                 return;
             }
         }
-        let expanded = self.expand_text(&line.text, at, 0);
+        let expanded = self.expand_text(&line.text, at);
         if origin.is_none() && expanded == line.text {
             self.emit_verbatim(line);
         } else {
@@ -699,11 +1095,15 @@ impl Pre<'_> {
             return;
         }
         let v = if value.starts_with(['{', '[']) {
-            Value::Str(value.to_owned())
+            Value::str(value)
         } else {
-            match self.eval(value, at, 0) {
+            let v = match self.grow(name, value, global, at) {
+                Some(v) => v,
+                None => self.eval(value, at),
+            };
+            match v {
                 Ok(v) => v,
-                Err(Failure::Soft(_)) => Value::Str(value.to_owned()),
+                Err(Failure::Soft(_)) => Value::str(value),
                 Err(Failure::Hard(m)) => {
                     self.error(at, m);
                     return;
@@ -714,7 +1114,84 @@ impl Pre<'_> {
                 }
             }
         };
-        self.set_var(name, v, global);
+        if !self.set_var(name, v, global) {
+            self.limit(at, HELD_LIMIT);
+        }
+    }
+
+    /// `$name + a + b` assigned to the text variable `$name`: appends to its text in place, so a
+    /// line that grows a variable copies what it adds, not what the variable holds. `None` when
+    /// `value` is not of that form, for `eval`.
+    fn grow(&mut self, name: &str, value: &str, global: bool, at: &Range<usize>) -> Option<Eval> {
+        let rest = value.strip_prefix(name)?;
+        if !rest.trim_start().starts_with('+') {
+            return None;
+        }
+        let left = self.var(name)?;
+        let Value::Str(old) = &left else {
+            return None;
+        };
+        let old = Rc::clone(old);
+        if let Err(e) = self.enter() {
+            return Some(Err(e));
+        }
+        let mut p = name.len();
+        let mut rights = Vec::new();
+        let mut held = 0;
+        let mut v = loop {
+            let before = p;
+            match operator(value, &mut p, 0) {
+                Some(("+", prec)) => match self.binary(value, &mut p, at, prec + 1) {
+                    Ok(r) => {
+                        if !self.charge(r.size()) {
+                            break Err(Failure::Limit(HELD_LIMIT.into()));
+                        }
+                        held += r.size();
+                        rights.push(r);
+                    }
+                    Err(e) => break Err(e),
+                },
+                _ => {
+                    p = before;
+                    break Ok(left);
+                }
+            }
+        };
+        skip(value, &mut p);
+        if v.is_ok() && p == value.len() {
+            // The variable lets go of its text, so the append below does not copy it. Every
+            // failure from here on is a limit, which stops the expansion.
+            let scope = if global {
+                self.scopes.first_mut()
+            } else {
+                self.scopes.last_mut()
+            };
+            if let Some(scope) = scope
+                && scope
+                    .get(name)
+                    .is_some_and(|s| matches!(s, Value::Str(s) if Rc::ptr_eq(s, &old)))
+                && let Some(taken) = scope.remove(name)
+            {
+                self.release(taken.size());
+            }
+        }
+        drop(old);
+        for r in rights {
+            v = v.and_then(|l| {
+                self.work(cost("+", &l, &r))?;
+                apply("+", l, r)
+            });
+        }
+        self.release(held);
+        let v = v.and_then(|l| self.climb(value, &mut p, at, 0, l));
+        self.nest -= 1;
+        Some(v.and_then(|v| {
+            skip(value, &mut p);
+            if p < value.len() {
+                return Err(Failure::Soft(format!("unexpected `{}`", &value[p..])));
+            }
+            Ok(v)
+        }))
     }
 
     /// `!define NAME value`, `!define NAME(a, b) body`, and the `!definelong` form with a body.
@@ -781,11 +1258,9 @@ impl Pre<'_> {
             self.error(at, format!("no `@startdef {id}` block in this document"));
             return;
         };
-        if self.depth >= MAX_DEPTH {
-            self.limit(at, "calls nest more than 64 deep");
+        if !self.expanded(at) || !self.deeper(at, "calls nest more than 64 deep") {
             return;
         }
-        self.depth += 1;
         self.exec(&block, Some(at));
         self.depth -= 1;
     }
@@ -793,25 +1268,35 @@ impl Pre<'_> {
     /// Runs the function or procedure `name` on `args`; a function's value.
     fn call(&mut self, name: &str, args: Vec<Value>, at: &Range<usize>) -> Value {
         let Some(f) = self.functions.get(name).cloned() else {
-            return Value::Str(String::new());
+            return Value::empty();
         };
         if self.depth >= MAX_DEPTH {
             self.limit(at, "calls nest more than 64 deep");
-            return Value::Str(String::new());
+            return Value::empty();
         }
         self.calls += 1;
         if self.calls > MAX_CALLS {
             self.limit(at, "functions are called more than 100,000 times");
-            return Value::Str(String::new());
+            return Value::empty();
         }
         let mut scope = HashMap::new();
+        let mut held = 0;
         for (i, (param, default)) in f.params.iter().enumerate() {
             let v = match (args.get(i), default) {
                 (Some(v), _) => v.clone(),
                 (None, Some(d)) => self.arg(d, at),
-                (None, None) => Value::Str(String::new()),
+                (None, None) => Value::empty(),
             };
-            scope.insert(param.clone(), v);
+            if !self.charge(v.size()) {
+                self.release(held);
+                self.limit(at, HELD_LIMIT);
+                return Value::empty();
+            }
+            held += v.size();
+            if let Some(old) = scope.insert(param.clone(), v) {
+                self.release(old.size());
+                held -= old.size();
+            }
         }
         self.depth += 1;
         self.scopes.push(scope);
@@ -822,16 +1307,19 @@ impl Pre<'_> {
         if !f.procedure {
             self.quiet -= 1;
         }
-        self.scopes.pop();
+        // The scope's parameters and locals were charged as they were set.
+        if let Some(scope) = self.scopes.pop() {
+            self.release(scope.values().map(Value::size).sum());
+        }
         self.depth -= 1;
         match flow {
             Flow::Return(v) => v,
-            Flow::Next => Value::Str(String::new()),
+            Flow::Next => Value::empty(),
         }
     }
 
     fn condition(&mut self, text: &str, at: &Range<usize>) -> bool {
-        match self.eval(text, at, 0) {
+        match self.eval(text, at) {
             Ok(v) => v.truthy(),
             Err(Failure::Soft(m) | Failure::Hard(m)) => {
                 self.error(at, m);
@@ -845,16 +1333,16 @@ impl Pre<'_> {
     }
 
     fn value(&mut self, text: &str, at: &Range<usize>) -> Value {
-        match self.eval(text, at, 0) {
+        match self.eval(text, at) {
             Ok(v) => v,
-            Err(Failure::Soft(_)) => Value::Str(text.to_owned()),
+            Err(Failure::Soft(_)) => Value::str(text),
             Err(Failure::Hard(m)) => {
                 self.error(at, m);
-                Value::Str(String::new())
+                Value::empty()
             }
             Err(Failure::Limit(m)) => {
                 self.limit(at, &m);
-                Value::Str(String::new())
+                Value::empty()
             }
         }
     }
@@ -862,18 +1350,15 @@ impl Pre<'_> {
     /// A call argument: an expression, or its text when it is not one.
     fn arg(&mut self, text: &str, at: &Range<usize>) -> Value {
         if text.is_empty() {
-            return Value::Str(String::new());
+            return Value::empty();
         }
         self.value(text, at)
     }
 
     /// Replaces the defines, variables, and calls in `text`.
-    fn expand_text(&mut self, text: &str, at: &Range<usize>, depth: usize) -> String {
-        if depth > MAX_DEPTH {
-            self.limit(at, "calls nest more than 64 deep");
-            return text.to_owned();
-        }
+    fn expand_text(&mut self, text: &str, at: &Range<usize>) -> String {
         let mut out = String::with_capacity(text.len());
+        let mut openers = Openers::default();
         let mut i = 0;
         let mut prev_ident = false;
         while i < text.len() && !self.stopped {
@@ -905,11 +1390,19 @@ impl Pre<'_> {
             }
             prev_ident = true;
             let call = text[after..].starts_with('(');
+            // The text expanded so far is held while a call or define runs.
+            let held = out.len();
+            if !self.charge(held) {
+                self.limit(at, HELD_LIMIT);
+                break;
+            }
+            let ops = &mut openers;
             let replaced = match c {
-                '%' => self.expand_builtin(text, name, after, at, call),
-                '$' => self.expand_variable(text, name, after, at, call),
-                _ => self.expand_define(text, name, after, at, depth, call),
+                '%' => self.expand_builtin(text, name, after, at, call, ops),
+                '$' => self.expand_variable(text, name, after, at, call, ops),
+                _ => self.expand_define(text, name, after, at, call, ops),
             };
+            self.release(held);
             match replaced {
                 Some((s, end)) => {
                     out.push_str(&s);
@@ -931,19 +1424,24 @@ impl Pre<'_> {
         name: &str,
         after: usize,
         at: &Range<usize>,
-        depth: usize,
         call: bool,
+        openers: &mut Openers,
     ) -> Option<(String, usize)> {
         let define = self.defines.get(name)?.clone();
         let (body, end) = match &define.params {
             None => (define.body, after),
             Some(params) if call => {
-                let (args, end) = parse_args(text, after)?;
+                let (args, end) = openers.args(text, after)?;
                 (substitute(&define.body, params, &args), end)
             }
             Some(_) => return None,
         };
-        Some((self.expand_text(&body, at, depth + 1), end))
+        if !self.expanded(at) || !self.deeper(at, "calls nest more than 64 deep") {
+            return Some((String::new(), end));
+        }
+        let expanded = self.expand_text(&body, at);
+        self.depth -= 1;
+        Some((expanded, end))
     }
 
     fn expand_variable(
@@ -953,13 +1451,17 @@ impl Pre<'_> {
         after: usize,
         at: &Range<usize>,
         call: bool,
+        openers: &mut Openers,
     ) -> Option<(String, usize)> {
         if call && self.functions.get(name).is_some_and(|f| !f.procedure) {
-            let (args, end) = parse_args(text, after)?;
-            let values = args.iter().map(|a| self.arg(a, at)).collect();
-            return Some((self.call(name, values, at).text(), end));
+            let (args, end) = openers.args(text, after)?;
+            let Some((values, held)) = self.values(&args, at) else {
+                return Some((String::new(), end));
+            };
+            self.release(held);
+            return Some((self.call(name, values, at).into_text(), end));
         }
-        self.var(name).map(|v| (v.text(), after))
+        self.var(name).map(|v| (v.into_text(), after))
     }
 
     fn expand_builtin(
@@ -969,12 +1471,13 @@ impl Pre<'_> {
         after: usize,
         at: &Range<usize>,
         call: bool,
+        openers: &mut Openers,
     ) -> Option<(String, usize)> {
         if !call {
             return None;
         }
         let word = &name[1..];
-        let (args, end) = parse_args(text, after)?;
+        let (args, end) = openers.args(text, after)?;
         if ENVIRONMENT.contains(&word) {
             self.error(
                 at,
@@ -982,9 +1485,23 @@ impl Pre<'_> {
             );
             return Some((String::new(), end));
         }
-        let values: Vec<Value> = args.iter().map(|a| self.arg(a, at)).collect();
-        match self.builtin(word, &values) {
-            Ok(Some(v)) => Some((v.text(), end)),
+        if !BUILTINS.contains(&word) {
+            self.once(Diagnostic::warning(
+                range(at),
+                format!("`{name}` is not supported and is kept as written"),
+            ));
+            return None;
+        }
+        let (values, held) = self.values(&args, at)?;
+        if self.work(held).is_err() {
+            self.release(held);
+            self.limit(at, WORK_LIMIT);
+            return Some((String::new(), end));
+        }
+        let v = self.builtin(word, &values);
+        self.release(held);
+        match v {
+            Ok(Some(v)) => Some((v.into_text(), end)),
             Ok(None) => None,
             Err(m) => {
                 self.error(at, m);
@@ -1011,22 +1528,68 @@ impl Pre<'_> {
         Ok(Some(match word {
             "true" => Value::Int(1),
             "false" => Value::Int(0),
-            "newline" => Value::Str("\n".into()),
+            // A break inside the text, not between statements: PlantUML's `\n`.
+            "newline" | "n" | "breakline" => Value::str("\\n"),
             "strlen" => {
                 need(1)?;
                 Value::Int(i64::try_from(text(0).chars().count()).unwrap_or(i64::MAX))
             }
+            "strpos" => {
+                need(2)?;
+                let (whole, part) = (text(0), text(1));
+                let at = whole
+                    .find(part.as_ref())
+                    .and_then(|b| i64::try_from(whole[..b].chars().count()).ok());
+                Value::Int(at.unwrap_or(-1))
+            }
+            "chr" => {
+                need(1)?;
+                // A control character would end the statement or not draw.
+                let c = u32::try_from(number(0)?)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|c| !c.is_control())
+                    .ok_or_else(|| format!("`{}` is not a character's code", text(0)))?;
+                Value::str(c.to_string())
+            }
+            "ord" => {
+                need(1)?;
+                Value::Int(
+                    text(0)
+                        .chars()
+                        .next()
+                        .map_or(0, |c| i64::from(u32::from(c))),
+                )
+            }
+            "mod" => {
+                need(2)?;
+                let m = number(0)?.checked_rem(number(1)?);
+                Value::Int(m.ok_or("division by zero")?)
+            }
+            "dec2hex" => {
+                need(1)?;
+                Value::str(format!("{:x}", number(0)?))
+            }
+            "hex2dec" => {
+                need(1)?;
+                // PlantUML gives 0 for text that is not a number.
+                Value::Int(i64::from_str_radix(text(0).trim(), 16).unwrap_or(0))
+            }
+            "boolval" => {
+                need(1)?;
+                Value::flag(args[0].truthy())
+            }
             "upper" => {
                 need(1)?;
-                Value::Str(text(0).to_uppercase())
+                Value::str(text(0).to_uppercase())
             }
             "lower" => {
                 need(1)?;
-                Value::Str(text(0).to_lowercase())
+                Value::str(text(0).to_lowercase())
             }
             "string" => {
                 need(1)?;
-                Value::Str(text(0))
+                Value::str(text(0))
             }
             "intval" => {
                 need(1)?;
@@ -1041,21 +1604,21 @@ impl Pre<'_> {
                 let start = usize::try_from(number(1)?).unwrap_or(0);
                 let whole = text(0);
                 let chars = whole.chars().skip(start);
-                Value::Str(if args.len() > 2 {
+                Value::str(if args.len() > 2 {
                     chars
                         .take(usize::try_from(number(2)?).unwrap_or(0))
-                        .collect()
+                        .collect::<String>()
                 } else {
                     chars.collect()
                 })
             }
             "variable_exists" => {
                 need(1)?;
-                Value::flag(self.var(&text(0)).is_some())
+                Value::flag(self.var(text(0).as_ref()).is_some())
             }
             "function_exists" => {
                 need(1)?;
-                Value::flag(self.functions.contains_key(&text(0)))
+                Value::flag(self.functions.contains_key(text(0).as_ref()))
             }
             _ => return Ok(None),
         }))
@@ -1063,13 +1626,13 @@ impl Pre<'_> {
 
     // Expressions: `||`, `&&`, `==` `!=`, `<` `>` `<=` `>=`, `+` `-`, `*` `/`, unary `!` `-`.
 
-    fn eval(&mut self, text: &str, at: &Range<usize>, depth: usize) -> Eval {
-        if self.nest >= MAX_NEST {
-            return Err(Failure::Limit("expressions nest too deeply".into()));
-        }
-        self.nest += 1;
+    // The recursive functions keep small frames, with the arithmetic in `apply` and the
+    // literals in `atom`, so MAX_NEST levels fit in a small stack.
+
+    fn eval(&mut self, text: &str, at: &Range<usize>) -> Eval {
+        self.enter()?;
         let mut p = 0;
-        let v = self.or(text, &mut p, at, depth);
+        let v = self.binary(text, &mut p, at, 0);
         self.nest -= 1;
         let v = v?;
         skip(text, &mut p);
@@ -1079,199 +1642,59 @@ impl Pre<'_> {
         Ok(v)
     }
 
-    fn or(&mut self, s: &str, p: &mut usize, at: &Range<usize>, d: usize) -> Eval {
-        let mut left = self.and(s, p, at, d)?;
-        while eat(s, p, "||") {
-            let right = self.and(s, p, at, d)?;
-            left = Value::flag(left.truthy() || right.truthy());
+    /// Binary operators of precedence `min` and above, left to right (precedence climbing).
+    fn binary(&mut self, s: &str, p: &mut usize, at: &Range<usize>, min: u8) -> Eval {
+        let left = self.unary(s, p, at)?;
+        self.climb(s, p, at, min, left)
+    }
+
+    /// The operators of precedence `min` and above after `left`.
+    fn climb(&mut self, s: &str, p: &mut usize, at: &Range<usize>, min: u8, left: Value) -> Eval {
+        let mut left = left;
+        while let Some((op, prec)) = operator(s, p, min) {
+            let n = left.size();
+            if !self.charge(n) {
+                return Err(Failure::Limit(HELD_LIMIT.into()));
+            }
+            let right = self.binary(s, p, at, prec + 1);
+            self.release(n);
+            let right = right?;
+            self.work(cost(op, &left, &right))?;
+            left = apply(op, left, right)?;
         }
         Ok(left)
     }
 
-    fn and(&mut self, s: &str, p: &mut usize, at: &Range<usize>, d: usize) -> Eval {
-        let mut left = self.equality(s, p, at, d)?;
-        while eat(s, p, "&&") {
-            let right = self.equality(s, p, at, d)?;
-            left = Value::flag(left.truthy() && right.truthy());
-        }
-        Ok(left)
-    }
-
-    fn equality(&mut self, s: &str, p: &mut usize, at: &Range<usize>, d: usize) -> Eval {
-        let mut left = self.compare(s, p, at, d)?;
-        loop {
-            let equal = if eat(s, p, "==") {
-                true
-            } else if eat(s, p, "!=") {
-                false
-            } else {
-                return Ok(left);
-            };
-            let right = self.compare(s, p, at, d)?;
-            let same = match (left.int(), right.int()) {
-                (Some(a), Some(b)) => a == b,
-                _ => left.text() == right.text(),
-            };
-            left = Value::flag(same == equal);
-        }
-    }
-
-    fn compare(&mut self, s: &str, p: &mut usize, at: &Range<usize>, d: usize) -> Eval {
-        let mut left = self.sum(s, p, at, d)?;
-        loop {
-            let op = ["<=", ">=", "<", ">"].into_iter().find(|op| eat(s, p, op));
-            let Some(op) = op else {
-                return Ok(left);
-            };
-            let right = self.sum(s, p, at, d)?;
-            let order = match (left.int(), right.int()) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => left.text().cmp(&right.text()),
-            };
-            left = Value::flag(match op {
-                "<=" => order.is_le(),
-                ">=" => order.is_ge(),
-                "<" => order.is_lt(),
-                _ => order.is_gt(),
-            });
-        }
-    }
-
-    fn sum(&mut self, s: &str, p: &mut usize, at: &Range<usize>, d: usize) -> Eval {
-        let mut left = self.product(s, p, at, d)?;
-        loop {
-            let plus = if eat(s, p, "+") {
-                true
-            } else if eat(s, p, "-") {
-                false
-            } else {
-                return Ok(left);
-            };
-            let right = self.product(s, p, at, d)?;
-            left = match (&left, &right) {
-                (Value::Int(a), Value::Int(b)) => {
-                    let n = if plus {
-                        a.checked_add(*b)
-                    } else {
-                        a.checked_sub(*b)
-                    };
-                    Value::Int(n.ok_or_else(|| Failure::Hard("the number overflows".into()))?)
-                }
-                _ if plus => {
-                    let (a, b) = (left.text(), right.text());
-                    if a.len() + b.len() > MAX_OUTPUT {
-                        return Err(Failure::Limit("the text is over 16 MiB".into()));
-                    }
-                    Value::Str(a + &b)
-                }
-                _ => Value::Int(
-                    number(&left)?
-                        .checked_sub(number(&right)?)
-                        .ok_or_else(|| Failure::Hard("the number overflows".into()))?,
-                ),
-            };
-        }
-    }
-
-    fn product(&mut self, s: &str, p: &mut usize, at: &Range<usize>, d: usize) -> Eval {
-        let mut left = self.unary(s, p, at, d)?;
-        loop {
-            let times = if eat(s, p, "*") {
-                true
-            } else if eat(s, p, "/") {
-                false
-            } else {
-                return Ok(left);
-            };
-            let right = self.unary(s, p, at, d)?;
-            let (a, b) = (number(&left)?, number(&right)?);
-            let n = if times {
-                a.checked_mul(b)
-            } else if b == 0 {
-                return Err(Failure::Hard("division by zero".into()));
-            } else {
-                a.checked_div(b)
-            };
-            left = Value::Int(n.ok_or_else(|| Failure::Hard("the number overflows".into()))?);
-        }
-    }
-
-    fn unary(&mut self, s: &str, p: &mut usize, at: &Range<usize>, d: usize) -> Eval {
+    fn unary(&mut self, s: &str, p: &mut usize, at: &Range<usize>) -> Eval {
         skip(s, p);
-        if d >= MAX_DEPTH {
-            return Err(Failure::Limit("expressions nest more than 64 deep".into()));
+        let not = s[*p..].starts_with('!') && !s[*p..].starts_with("!=");
+        if !(not || s[*p..].starts_with('-')) {
+            return self.primary(s, p, at);
         }
-        if s[*p..].starts_with('!') && !s[*p..].starts_with("!=") {
-            *p += 1;
-            let v = self.unary(s, p, at, d + 1)?;
-            return Ok(Value::flag(!v.truthy()));
-        }
-        if eat(s, p, "-") {
-            let v = self.unary(s, p, at, d + 1)?;
-            return Ok(Value::Int(
-                number(&v)?
-                    .checked_neg()
-                    .ok_or_else(|| Failure::Hard("the number overflows".into()))?,
-            ));
-        }
-        self.primary(s, p, at, d)
+        *p += 1;
+        self.enter()?;
+        let v = self.unary(s, p, at);
+        self.nest -= 1;
+        negate(v?, not)
     }
 
-    fn primary(&mut self, s: &str, p: &mut usize, at: &Range<usize>, d: usize) -> Eval {
+    fn primary(&mut self, s: &str, p: &mut usize, at: &Range<usize>) -> Eval {
         skip(s, p);
-        if d >= MAX_DEPTH {
-            return Err(Failure::Limit("expressions nest more than 64 deep".into()));
-        }
-        let rest = &s[*p..];
-        let Some(c) = rest.chars().next() else {
-            return Err(Failure::Soft("expected a value".into()));
-        };
-        if c == '(' {
+        if s[*p..].starts_with('(') {
             *p += 1;
-            let v = self.or(s, p, at, d + 1)?;
+            self.enter()?;
+            let v = self.binary(s, p, at, 0);
+            self.nest -= 1;
+            let v = v?;
             if !eat(s, p, ")") {
                 return Err(Failure::Soft("expected `)`".into()));
             }
             return Ok(v);
         }
-        if c == '"' || c == '\'' {
-            let body = &rest[1..];
-            let Some(n) = body.find(c) else {
-                return Err(Failure::Soft("unclosed string".into()));
-            };
-            *p += n + 2;
-            return Ok(Value::Str(body[..n].to_owned()));
+        match atom(s, p)? {
+            Atom::Value(v) => Ok(v),
+            Atom::Reference(name, args) => self.reference(&s[name], args, at),
         }
-        if c.is_ascii_digit() {
-            let n = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            *p += n;
-            return rest[..n]
-                .parse()
-                .map(Value::Int)
-                .map_err(|_| Failure::Hard("the number overflows".into()));
-        }
-        if c == '$' || c == '%' {
-            let n = rest[1..]
-                .find(|c: char| !is_ident(c))
-                .unwrap_or(rest.len() - 1);
-            if n == 0 {
-                return Err(Failure::Soft(format!("unexpected `{c}`")));
-            }
-            let name = &rest[..=n];
-            *p += n + 1;
-            let args = if s[*p..].starts_with('(') {
-                let (args, end) =
-                    parse_args(s, *p).ok_or_else(|| Failure::Soft("unclosed `(`".into()))?;
-                *p = end;
-                Some(args)
-            } else {
-                None
-            };
-            return self.reference(name, args, at);
-        }
-        Err(Failure::Soft(format!("unexpected `{}`", rest.trim())))
     }
 
     /// A `$variable`, a `$function(...)` call, or a `%builtin(...)` call in an expression.
@@ -1283,8 +1706,19 @@ impl Pre<'_> {
                     "`{name}` reads the environment and is not supported"
                 )));
             }
-            let values: Vec<Value> = args.iter().map(|a| self.arg(a, at)).collect();
-            return match self.builtin(word, &values) {
+            if !BUILTINS.contains(&word) {
+                return Err(Failure::Hard(format!("`{name}` is not supported")));
+            }
+            let (values, held) = self
+                .values(&args, at)
+                .ok_or_else(|| Failure::Limit(HELD_LIMIT.into()))?;
+            if let Err(e) = self.work(held) {
+                self.release(held);
+                return Err(e);
+            }
+            let v = self.builtin(word, &values);
+            self.release(held);
+            return match v {
                 Ok(Some(v)) => Ok(v),
                 Ok(None) => Err(Failure::Hard(format!("`{name}` is not supported"))),
                 Err(m) => Err(Failure::Hard(m)),
@@ -1292,7 +1726,10 @@ impl Pre<'_> {
         }
         match args {
             Some(args) if self.functions.get(name).is_some_and(|f| !f.procedure) => {
-                let values = args.iter().map(|a| self.arg(a, at)).collect();
+                let (values, held) = self
+                    .values(&args, at)
+                    .ok_or_else(|| Failure::Limit(HELD_LIMIT.into()))?;
+                self.release(held);
                 Ok(self.call(name, values, at))
             }
             Some(_) => Err(Failure::Hard(format!("`{name}` is not a function"))),
@@ -1301,6 +1738,176 @@ impl Pre<'_> {
                 .ok_or_else(|| Failure::Hard(format!("`{name}` is not defined"))),
         }
     }
+}
+
+/// The binary operators and their precedence, longest first where one starts another.
+const OPERATORS: [(&str, u8); 12] = [
+    ("||", 1),
+    ("&&", 2),
+    ("==", 3),
+    ("!=", 3),
+    ("<=", 4),
+    (">=", 4),
+    ("<", 4),
+    (">", 4),
+    ("+", 5),
+    ("-", 5),
+    ("*", 6),
+    ("/", 6),
+];
+
+/// Consumes the binary operator at `p` when its precedence is `min` or more.
+fn operator(s: &str, p: &mut usize, min: u8) -> Option<(&'static str, u8)> {
+    skip(s, p);
+    let rest = s.get(*p..)?;
+    let &(op, prec) = OPERATORS.iter().find(|(op, _)| rest.starts_with(op))?;
+    if prec < min {
+        return None;
+    }
+    *p += op.len();
+    Some((op, prec))
+}
+
+/// `left op right`.
+fn apply(op: &str, left: Value, right: Value) -> Eval {
+    let overflow = || Failure::Hard("the number overflows".into());
+    Ok(match op {
+        "||" => Value::flag(left.truthy() || right.truthy()),
+        "&&" => Value::flag(left.truthy() && right.truthy()),
+        "==" | "!=" => {
+            let same = match (left.int(), right.int()) {
+                (Some(a), Some(b)) => a == b,
+                _ => left.text() == right.text(),
+            };
+            Value::flag(same == (op == "=="))
+        }
+        "<=" | ">=" | "<" | ">" => {
+            let order = match (left.int(), right.int()) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                _ => left.text().cmp(&right.text()),
+            };
+            Value::flag(match op {
+                "<=" => order.is_le(),
+                ">=" => order.is_ge(),
+                "<" => order.is_lt(),
+                _ => order.is_gt(),
+            })
+        }
+        "+" => match (left, right) {
+            (Value::Int(a), Value::Int(b)) => Value::Int(a.checked_add(b).ok_or_else(overflow)?),
+            (left, right) => {
+                let b = right.text();
+                let mut a = match left {
+                    Value::Str(a) => a,
+                    Value::Int(n) => Rc::new(n.to_string()),
+                };
+                let len = a.len().saturating_add(b.len());
+                if len > MAX_OUTPUT {
+                    return Err(Failure::Limit("the text is over 16 MiB".into()));
+                }
+                // Text no one else holds grows in place.
+                match Rc::get_mut(&mut a) {
+                    Some(text) => text.push_str(&b),
+                    None => {
+                        let mut text = String::with_capacity(len);
+                        text.push_str(&a);
+                        text.push_str(&b);
+                        a = Rc::new(text);
+                    }
+                }
+                Value::Str(a)
+            }
+        },
+        "-" => Value::Int(
+            number(&left)?
+                .checked_sub(number(&right)?)
+                .ok_or_else(overflow)?,
+        ),
+        "*" => Value::Int(
+            number(&left)?
+                .checked_mul(number(&right)?)
+                .ok_or_else(overflow)?,
+        ),
+        _ => {
+            let (a, b) = (number(&left)?, number(&right)?);
+            if b == 0 {
+                return Err(Failure::Hard("division by zero".into()));
+            }
+            Value::Int(a.checked_div(b).ok_or_else(overflow)?)
+        }
+    })
+}
+
+/// The bytes `left op right` copies or reads (MAX_WORK): none for numbers, what is appended when
+/// `+` grows text no one else holds, else both texts.
+fn cost(op: &str, left: &Value, right: &Value) -> usize {
+    match (left, right) {
+        (Value::Int(_), Value::Int(_)) => 0,
+        (Value::Str(a), _) if op == "+" && Rc::strong_count(a) == 1 => right.size(),
+        _ => left.size().saturating_add(right.size()),
+    }
+}
+
+/// Unary `!v` when `not`, else `-v`.
+fn negate(v: Value, not: bool) -> Eval {
+    if not {
+        return Ok(Value::flag(!v.truthy()));
+    }
+    Ok(Value::Int(number(&v)?.checked_neg().ok_or_else(|| {
+        Failure::Hard("the number overflows".into())
+    })?))
+}
+
+/// A literal, or a `$name` or `%name` with its arguments when it is called.
+enum Atom {
+    Value(Value),
+    Reference(Range<usize>, Option<Vec<String>>),
+}
+
+/// The literal or reference at `p` (after whitespace).
+fn atom(s: &str, p: &mut usize) -> Result<Atom, Failure> {
+    let rest = &s[*p..];
+    let Some(c) = rest.chars().next() else {
+        return Err(Failure::Soft("expected a value".into()));
+    };
+    if c == '"' || c == '\'' {
+        let body = &rest[1..];
+        let Some(n) = body.find(c) else {
+            return Err(Failure::Soft("unclosed string".into()));
+        };
+        *p += n + 2;
+        return Ok(Atom::Value(Value::str(&body[..n])));
+    }
+    if c.is_ascii_digit() {
+        let n = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        *p += n;
+        return rest[..n]
+            .parse()
+            .map(|n| Atom::Value(Value::Int(n)))
+            .map_err(|_| Failure::Hard("the number overflows".into()));
+    }
+    if c == '$' || c == '%' {
+        let n = rest[1..]
+            .find(|c: char| !is_ident(c))
+            .unwrap_or(rest.len() - 1);
+        if n == 0 {
+            return Err(Failure::Soft(format!("unexpected `{c}`")));
+        }
+        let name = *p..*p + n + 1;
+        *p += n + 1;
+        let args = if s[*p..].starts_with('(') {
+            let (args, end) =
+                parse_args(s, *p).ok_or_else(|| Failure::Soft("unclosed `(`".into()))?;
+            *p = end;
+            Some(args)
+        } else {
+            None
+        };
+        return Ok(Atom::Reference(name, args));
+    }
+    Err(Failure::Soft(format!("unexpected `{}`", rest.trim())))
 }
 
 fn number(v: &Value) -> Result<i64, Failure> {
@@ -1357,7 +1964,7 @@ fn collect(lines: &[Line], from: usize, ends: &[&str]) -> (Vec<Line>, usize) {
     let mut i = from;
     while i < lines.len() {
         let t = lines[i].text.trim().to_ascii_lowercase();
-        if ends.iter().any(|e| t.starts_with(e)) {
+        if !lines[i].comment && ends.iter().any(|e| t.starts_with(e)) {
             return (lines[from..i].to_vec(), i + 1);
         }
         i += 1;
@@ -1365,10 +1972,29 @@ fn collect(lines: &[Line], from: usize, ends: &[&str]) -> (Vec<Line>, usize) {
     (lines[from..].to_vec(), lines.len())
 }
 
+/// Where `!return` starts in a `!function` header that carries its body on the same line:
+/// `$f($a) !return $a + 1`.
+fn inline_return(header: &str) -> Option<usize> {
+    let end = match header.find('(') {
+        Some(open) => parse_args(header, open)?.1,
+        None => header
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(header.len()),
+    };
+    let rest = header.get(end..)?;
+    let at = end + (rest.len() - rest.trim_start().len());
+    let word = header.get(at..at + "!return".len())?;
+    let after = header[at + word.len()..].chars().next();
+    (word.eq_ignore_ascii_case("!return") && !after.is_some_and(is_ident)).then_some(at)
+}
+
 /// The index of the `!endwhile` that closes the `!while` whose body starts at `from`.
 fn matching_end(lines: &[Line], from: usize) -> Option<usize> {
     let mut depth = 1usize;
     for (i, l) in lines.iter().enumerate().skip(from) {
+        if l.comment {
+            continue;
+        }
         match directive(l.text.trim()).as_deref() {
             Some("while") => depth += 1,
             Some("endwhile") => {
@@ -1478,7 +2104,26 @@ mod tests {
         let src = "%strlen(\"abc\") %upper(\"a\") %lower(\"A\") %substr(\"hello\", 1, 3) \
                    %string(5) %intval(\"7\") %not(0) %true() %false()\n!$x = 1\n";
         assert_eq!(lines(src), ["3 A a ell 5 7 1 1 0"]);
-        assert_eq!(lines("!$x = 1\na%newline()b\n"), ["a", "b"]);
+        // A line break stays inside its statement.
+        assert_eq!(
+            lines("!$x = \"c\" + %newline() + \"d\"\na%newline()b%n()c%breakline()d $x\n"),
+            ["a\\nb\\nc\\nd c\\nd"]
+        );
+        assert_eq!(
+            lines(
+                "!$x = 1\n%strpos(\"h\u{e9}llo\", \"l\") %strpos(\"a\", \"z\") %chr(65) %ord(\"A\") %mod(7, 4) \
+                 %dec2hex(255) %hex2dec(\"fF\") %hex2dec(\"zz\") %boolval(3) %boolval(0)\n"
+            ),
+            ["2 -1 A 65 3 ff 255 0 1 0"]
+        );
+        assert_eq!(errors("%mod(1, 0)\n"), ["division by zero"]);
+        assert_eq!(
+            errors("%chr(10)\n%chr(-1)\n"),
+            [
+                "`10` is not a character's code",
+                "`-1` is not a character's code"
+            ]
+        );
         assert_eq!(
             lines("!$x = 1\n!if %variable_exists(\"$x\")\nyes\n!endif\n"),
             ["yes"]
@@ -1519,8 +2164,311 @@ mod tests {
         assert_eq!(e, ["calls nest more than 64 deep"]);
         let e = errors("!while 1\n!endwhile\n");
         assert_eq!(e, ["`!while` runs more than 10,000 iterations"]);
-        let nested = format!("!$a = {}1{}\n", "(".repeat(100), ")".repeat(100));
-        assert!(errors(&nested)[0].contains("nest"));
+        let nested = format!("!$a = {}1{}\n", "(".repeat(200), ")".repeat(200));
+        assert_eq!(errors(&nested), [NEST_LIMIT]);
+        // Up to the bound, nesting evaluates.
+        let fits = format!("!$a = {}1{}\n$a\n", "(".repeat(60), ")".repeat(60));
+        assert_eq!(lines(&fits), ["1"]);
+    }
+
+    /// Reviewer's input: 100 levels of `%strlen(` each wrapping 30 parentheses. Every expression
+    /// level shares one budget, so it is one error and not a stack overflow.
+    fn strlen_tower(levels: usize, parens: usize) -> String {
+        let mut expr = String::from("1");
+        for _ in 0..levels {
+            expr = format!(
+                "%strlen({}{expr}{})",
+                "(".repeat(parens),
+                ")".repeat(parens)
+            );
+        }
+        format!("@startuml\n!$a = {expr}\nAlice -> Bob : $a\n@enduml\n")
+    }
+
+    #[test]
+    fn deep_input_fits_in_a_small_stack() {
+        let run = || {
+            let deep = |src: &str, message: &str| {
+                let e = errors(src);
+                assert_eq!(e, [message], "{}", &src[..src.len().min(80)]);
+            };
+            deep(&strlen_tower(100, 30), NEST_LIMIT);
+            deep(&strlen_tower(1000, 0), NEST_LIMIT);
+            // The same in text, through the builtin call there.
+            let text = strlen_tower(100, 30).replace("!$a = ", "A -> B : ");
+            deep(&format!("!$x = 1\n{text}"), NEST_LIMIT);
+            deep(
+                &format!("!$a = {}1{}\n", "(".repeat(10_000), ")".repeat(10_000)),
+                NEST_LIMIT,
+            );
+            deep(&format!("!$a = {}1\n", "!".repeat(10_000)), NEST_LIMIT);
+            deep(&format!("!$a = {}1\n", "- ".repeat(10_000)), NEST_LIMIT);
+            // Calls that each nest their own expressions share the same budget.
+            let parens = format!("{}$f($n - 1){}", "(".repeat(20), ")".repeat(20));
+            let recursive = format!(
+                "!function $f($n)\n!if $n == 0\n!return {}1{}\n!endif\n!return {parens}\n\
+                 !endfunction\n!$a = $f(60)\n",
+                "(".repeat(300),
+                ")".repeat(300)
+            );
+            deep(&recursive, NEST_LIMIT);
+            // The most frames: 63 calls deep, then parentheses up to the expression bound.
+            let recursive = format!(
+                "!function $f($n)\n!if $n == 0\n!return {}1{}\n!endif\n!return $f($n - 1)\n\
+                 !endfunction\n!$a = $f(62)\n",
+                "(".repeat(300),
+                ")".repeat(300)
+            );
+            deep(&recursive, NEST_LIMIT);
+            // Each call made in an expression is an expression level too.
+            let recursive = "!function $f($n)\n!return $f($n + 1)\n!endfunction\nA $f(0)\n";
+            deep(recursive, NEST_LIMIT);
+            let procedure = "!procedure $p()\n$p()\n!endprocedure\n$p()\n";
+            deep(procedure, "calls nest more than 64 deep");
+            // Procedures 63 deep, then an expression as deep as it may be.
+            let procedure = format!(
+                "!procedure $p($n)\n!if $n == 0\n!$a = {}\n!else\n$p($n - 1)\n!endif\n\
+                 !endprocedure\n$p(62)\n",
+                strlen_tower(100, 0)
+                    .lines()
+                    .nth(1)
+                    .unwrap_or("")
+                    .replace("!$a = ", "")
+            );
+            deep(&procedure, NEST_LIMIT);
+            // Defines, includes, and loops nest within the same depth.
+            let mut defines = String::from("!define D0 $g()\n");
+            for i in 1..60 {
+                defines.push_str(&format!("!define D{i} D{}\n", i - 1));
+            }
+            defines.push_str("!function $g()\n!return $g()\n!endfunction\nD59\n");
+            deep(&defines, "calls nest more than 64 deep");
+            let mut blocks = String::from("@startdef b0\nx\n@enddef\n");
+            for i in 1..200 {
+                blocks.push_str(&format!(
+                    "@startdef b{i}\n!includedef b{}\n@enddef\n",
+                    i - 1
+                ));
+            }
+            blocks.push_str("!includedef b199\n");
+            deep(&blocks, "calls nest more than 64 deep");
+            let whiles = format!(
+                "{}x\n{}",
+                "!while 1\n".repeat(5_000),
+                "!endwhile\n".repeat(5_000)
+            );
+            deep(&whiles, "`!while` loops and calls nest more than 64 deep");
+        };
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(run)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn empty_define_and_include_chains_are_bounded() {
+        let limit = "defines and includes are expanded more than 100,000 times";
+        let mut defs = String::from("@startuml\n!define A0\n");
+        for i in 1..=40 {
+            defs.push_str(&format!("!define A{i} A{} A{}\n", i - 1, i - 1));
+        }
+        defs.push_str("Alice -> Bob : A40\n@enduml\n");
+        assert_eq!(errors(&defs), [limit]);
+        let mut blocks = String::from("@startdef b0\n@enddef\n");
+        for i in 1..=40 {
+            blocks.push_str(&format!(
+                "@startdef b{i}\n!includedef b{0}\n!includedef b{0}\n@enddef\n",
+                i - 1
+            ));
+        }
+        blocks.push_str("@startuml\n!includedef b40\n@enduml\n");
+        assert_eq!(errors(&blocks), [limit]);
+    }
+
+    #[test]
+    fn unclosed_calls_are_read_in_linear_time() {
+        // 40,000 unclosed builtin calls on one line: each `(` is scanned once.
+        let src = format!("!$x = 1\nA -> B : {}\n", "%a(".repeat(40_000));
+        let start = std::time::Instant::now();
+        let e = expand(&src).unwrap();
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert!(e.diagnostics.is_empty(), "{:?}", e.diagnostics);
+        assert!(e.text.trim_end().ends_with(&"%a(".repeat(3)));
+        // A call after an unclosed one still expands; one inside a quote it opened does not.
+        let src = "!function $g($a)\n!return $a + 1\n!endfunction\n\
+                   $g( x $g(1) y\n$g( \" $g(1)\n";
+        assert_eq!(lines(src), ["$g( x 2 y", "$g( \" $g(1)"]);
+        let src = "!define D(a) [a]\nD( D(1) %strlen(\"ab\")\n";
+        assert_eq!(lines(src), ["D( [1] 2"]);
+    }
+
+    #[test]
+    fn nested_ifs_are_read_in_linear_time() {
+        let n = 50_000;
+        let src = format!("{}x\n{}", "!if 1\n".repeat(n), "!endif\n".repeat(n));
+        let start = std::time::Instant::now();
+        assert_eq!(lines(&src), ["x"]);
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        // `!else` and `!elseif` inside an inactive branch stay inactive.
+        let src =
+            "!if 0\n!if 0\na\n!elseif 1\nb\n!else\nc\n!endif\n!else\nd\n!if 1\ne\n!endif\n!endif\n";
+        assert_eq!(lines(src), ["d", "e"]);
+    }
+
+    #[test]
+    fn held_text_is_bounded() {
+        // A 16 MiB string, then copies of it: 64 MiB in all is the bound.
+        let mut src = String::from(
+            "!$s = \"xxxxxxxx\"\n!$i = 0\n!while $i < 21\n!$s = $s + $s\n!$i = $i + 1\n!endwhile\n",
+        );
+        for i in 1..=1000 {
+            src.push_str(&format!("!$a{i} = $s\n"));
+        }
+        assert_eq!(errors(&src), [HELD_LIMIT]);
+        // Arguments are held too.
+        let args = "!$s = \"xxxxxxxx\"\n!$i = 0\n!while $i < 21\n!$s = $s + $s\n!$i = $i + 1\n\
+                    !endwhile\n!function $f($a)\n!return 1\n!endfunction\n\
+                    !$r = $f($s, $s, $s, $s, $s, $s, $s, $s)\n";
+        assert_eq!(errors(args), [HELD_LIMIT]);
+        // A call's parameters and locals are let go when it returns.
+        let calls = "!$s = \"xxxxxxxx\"\n!$i = 0\n!while $i < 17\n!$s = $s + $s\n!$i = $i + 1\n\
+                     !endwhile\n!function $f($a)\n!$t = $a + $a\n!return 1\n!endfunction\n\
+                     !$i = 0\n!while $i < 50\n!$r = $f($s)\n!$i = $i + 1\n!endwhile\n";
+        assert_eq!(errors(calls), Vec::<String>::new());
+    }
+
+    #[test]
+    fn block_comments_are_not_evaluated() {
+        // Only comments hold directives: nothing to preprocess.
+        let src = "@startuml\n/'\n!if 0\nold stuff\n'/\nAlice -> Bob : hi\n@enduml\n";
+        assert!(expand(src).is_none());
+        let lowered = crate::diagram::lower(src);
+        assert!(lowered.diagnostics.is_empty(), "{:?}", lowered.diagnostics);
+        let src = "!$x = 1\n/' !define A B\n!if 0\n'/\nA $x\n/' !endif '/\n";
+        assert_eq!(
+            lines(src),
+            ["/' !define A B", "!if 0", "'/", "A 1", "/' !endif '/"]
+        );
+        assert!(errors(src).is_empty());
+        // A comment in a function body hides its closer.
+        let src = "!function $f()\n/'\n!endfunction\n'/\n!return 2\n!endfunction\n$f()\n";
+        assert_eq!(lines(src), ["2"]);
+    }
+
+    #[test]
+    fn one_line_functions() {
+        let src = "@startuml\n!function $double($a) !return $a + $a\nAlice -> Bob : $double(2)\n@enduml\n";
+        assert_eq!(lines(src), ["@startuml", "Alice -> Bob : 4", "@enduml"]);
+        let src = "!unquoted function $one() !RETURN 1\n$one()\n";
+        assert_eq!(lines(src), ["1"]);
+    }
+
+    #[test]
+    fn an_unclosed_if_is_an_error() {
+        let src = "@startuml\n!$debug = 0\n!if $debug\nAlice -> Bob\n@enduml\n";
+        let e = expand(src).unwrap();
+        let messages: Vec<&str> = e.diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(messages, ["unclosed `!if`: expected `!endif`"]);
+        let at = e.diagnostics[0].range;
+        assert_eq!(
+            &src[usize::from(at.start())..usize::from(at.end())],
+            "!if $debug"
+        );
+        // The end line is kept, so it is not also a missing end.
+        assert!(e.text.trim_end().ends_with("@enduml"), "{:?}", e.text);
+        let lowered = crate::diagram::lower(src);
+        assert_eq!(lowered.diagnostics.len(), 1, "{:?}", lowered.diagnostics);
+        // In a function called twice, it is reported once.
+        let src = "!function $f()\n!if 1\n!endfunction\n$f()\n$f()\n";
+        assert_eq!(errors(src), ["unclosed `!if`: expected `!endif`"]);
+    }
+
+    #[test]
+    fn unknown_builtins_in_text_are_warnings() {
+        let e = expand("!$x = 1\nA -> B : %splitstr($nope) %splitstr(1)\n").unwrap();
+        assert_eq!(e.text, "A -> B : %splitstr($nope) %splitstr(1)\n");
+        // Reported once, and its arguments are not evaluated.
+        assert_eq!(e.diagnostics.len(), 1, "{:?}", e.diagnostics);
+        assert_eq!(
+            e.diagnostics[0].severity,
+            crate::diagnostic::Severity::Warning
+        );
+        assert_eq!(
+            e.diagnostics[0].message,
+            "`%splitstr` is not supported and is kept as written"
+        );
+        assert_eq!(
+            errors("!$x = 1\nbuilt %date()\n"),
+            ["`%date` reads the environment and is not supported"]
+        );
+        assert_eq!(
+            errors("!$v = %splitstr($nope)\n"),
+            ["`%splitstr` is not supported"]
+        );
+    }
+
+    #[test]
+    fn builtins_in_text_run_without_directives() {
+        assert_eq!(
+            lines("A -> B : %upper(\"abc\") %strlen(\"abc\")\n"),
+            ["A -> B : ABC 3"]
+        );
+        assert_eq!(
+            errors("A -> B : %foo(1)\n"),
+            ["`%foo` is not supported and is kept as written"]
+        );
+        assert_eq!(
+            errors("A -> B : %getenv(\"HOME\")\n"),
+            ["`%getenv` reads the environment and is not supported"]
+        );
+        // Text that only looks like a call, or a call in a comment, leaves nothing to expand.
+        assert!(expand("A -> B : 50%(x) % upper(1) %strlen(x\n").is_none());
+        assert!(expand("/' %upper(\"a\") '/\nA -> B\n").is_none());
+    }
+
+    #[test]
+    fn appends_and_reads_do_not_copy_the_variable() {
+        // A 1 KiB value, then 16,000 appends of it: 16 MB in all.
+        let mut src = String::from("!$k = \"x\"\n");
+        src.push_str(&"!$k = $k + $k\n".repeat(10));
+        src.push_str("!$s = \"\"\n");
+        src.push_str(&"!$s = $s + $k\n".repeat(16_000));
+        // An 8 MiB value, then 20,000 lines that read it.
+        src.push_str("!$b = \"x\"\n");
+        src.push_str(&"!$b = $b + $b\n".repeat(23));
+        src.push_str(&"!$t = $b\n".repeat(20_000));
+        src.push_str("A -> B : %strlen($s) %strlen($t)\n");
+        let start = std::time::Instant::now();
+        let e = expand(&src).unwrap();
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert!(e.diagnostics.is_empty(), "{:?}", e.diagnostics);
+        assert_eq!(e.text, "A -> B : 16384000 8388608\n");
+        // Appends keep the order and the other operands' values.
+        let src = "!$s = \"a\"\n!$s = $s + \"b\" + 1 + $s\n!$s = $s + 2 == \"ab1a2\"\n$s\n";
+        assert_eq!(lines(src), ["1"]);
+        let src = "!$s = \"a\"\n!$s = $s + $nope\n$s\n";
+        assert_eq!(lines(src), ["a"]);
+        assert_eq!(errors(src), ["`$nope` is not defined"]);
+        // A local of the same name gets the global's text plus the operand.
+        let src = "!$s = \"a\"\n!function $f()\n!$s = $s + \"b\"\n!return $s\n!endfunction\n\
+                   $f() $s\n";
+        assert_eq!(lines(src), ["ab a"]);
+    }
+
+    #[test]
+    fn copied_text_is_bounded() {
+        // An 8 MiB value copied into a new one per line passes 256 MiB on about the 30th line.
+        let mut src = String::from("!$b = \"x\"\n");
+        src.push_str(&"!$b = $b + $b\n".repeat(23));
+        src.push_str(&"!$t = $b + \"x\"\n".repeat(1_000));
+        assert_eq!(errors(&src), [WORK_LIMIT]);
+        // Comparisons read both texts.
+        let mut src = String::from("!$b = \"x\"\n");
+        src.push_str(&"!$b = $b + $b\n".repeat(23));
+        src.push_str("!$i = 0\n!while $b == $b\n!$i = $i + 1\n!endwhile\n");
+        assert_eq!(errors(&src), [WORK_LIMIT]);
     }
 
     #[test]
@@ -1544,12 +2492,12 @@ mod tests {
             "!$s = \"xxxxxxxx\"\n!$i = 0\n!while $i < 40\n!$s = $s + $s\n!$i = $i + 1\n!endwhile\n";
         // A loop that passes the bound stops there, with one error.
         assert_eq!(errors(grow), ["the text is over 16 MiB"]);
-        let mut defs = String::from("!define A0 xxxxxxxx\n");
-        for i in 1..30 {
+        let mut defs = format!("!define A0 {}\n", "x".repeat(1000));
+        for i in 1..20 {
             defs.push_str(&format!("!define A{i} A{} A{}\n", i - 1, i - 1));
         }
-        defs.push_str("A29\n");
-        assert!(errors(&defs)[0].contains("16 MiB"));
+        defs.push_str("A19\n");
+        assert_eq!(errors(&defs), ["the expanded text is over 16 MiB"]);
     }
 
     #[test]

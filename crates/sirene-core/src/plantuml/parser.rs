@@ -55,6 +55,7 @@ const KEYWORDS: &[&str] = &[
     "critical",
     "group",
     "end",
+    "endbox",
     "box",
     "hide",
     "show",
@@ -269,7 +270,12 @@ impl Parser<'_> {
         let kw = &r[..n];
         self.end = format!("@end{}", kw[6..].to_ascii_lowercase());
         if !super::supported(self.kind) && !kw.eq_ignore_ascii_case("@startuml") {
-            let message = format!("`{kw}` diagrams are not supported yet");
+            let message = match super::detect::similar_start(&kw[6..]) {
+                Some(word) => {
+                    format!("unknown diagram type `{kw}`; did you mean `@start{word}`?")
+                }
+                None => format!("`{kw}` diagrams are not supported yet"),
+            };
             let start = self.pos;
             self.start(HEADER);
             self.token(GRAPH_KW, n);
@@ -471,10 +477,37 @@ impl Parser<'_> {
         true
     }
 
+    /// The `&` before a statement that goes beside the one before it (PSEQ-3), and the length
+    /// it takes with the space after it.
+    fn amp(&mut self) {
+        if self.rest().starts_with('&') {
+            self.token(AMP, 1);
+            self.ws();
+        }
+    }
+
+    fn amp_len(&self) -> usize {
+        let r = self.rest();
+        r.strip_prefix('&')
+            .map_or(0, |after| 1 + crate::lines::ws_len(after))
+    }
+
     fn statement(&mut self) {
         let r = self.rest();
         let line = &r[..crate::lines::line_len(r)];
-        if r.starts_with('!') {
+        if r.starts_with('&') {
+            let r = &r[self.amp_len()..];
+            let line = &r[..crate::lines::line_len(r)];
+            if let Some(kw) = keyword_in(r, &["note", "hnote", "rnote"]) {
+                self.note(kw.len());
+            } else if let Some(kw) = keyword_in(r, KEYWORDS)
+                && find_arrow(line).is_none()
+            {
+                self.keyword_stmt(kw);
+            } else {
+                self.message();
+            }
+        } else if r.starts_with('!') {
             self.directive();
         } else if line.starts_with("==") {
             self.bracketed("=", "==");
@@ -669,6 +702,7 @@ impl Parser<'_> {
     /// `#color`, then `: text` or lines up to `end note`.
     fn note(&mut self, kw: usize) {
         self.start(NOTE_STMT);
+        self.amp();
         self.token(NOTE_KW, kw);
         self.ws();
         let side = keyword_in(self.rest(), &["left", "right", "over", "across"]);
@@ -755,10 +789,14 @@ impl Parser<'_> {
     /// The lines after this one up to one of `closers` (lowercase, words separated by one
     /// space), each a `TEXT`, and the closer an `END_KW`.
     fn body(&mut self, closers: &[&str], what: &str) {
+        let before = &self.src[..self.pos];
+        let line = before.rfind('\n').map_or(0, |i| i + 1);
+        let opener = line + crate::lines::ws_len(&before[line..])..before.trim_end().len();
+        let message = format!("unclosed `{what}`: expected `{}`", closers[0]);
         loop {
             let nl = crate::lines::newline_len(self.rest());
             if nl == 0 {
-                self.unclosed(format!("unclosed `{what}`: expected `{}`", closers[0]));
+                self.unclosed(opener, message);
                 return;
             }
             self.token(NEWLINE, nl);
@@ -766,7 +804,7 @@ impl Parser<'_> {
             let r = self.rest();
             let len = crate::lines::trim_end_len(r, crate::lines::line_len(r));
             if self.end_len().is_some() {
-                self.unclosed(format!("unclosed `{what}`: expected `{}`", closers[0]));
+                self.unclosed(opener, message);
                 return;
             }
             if closers.contains(&squeeze(&r[..len]).as_str()) {
@@ -855,6 +893,7 @@ impl Parser<'_> {
     /// Any other keyword statement: its keyword, then a participant name or text.
     fn keyword_stmt(&mut self, kw: &str) {
         self.start(SEQ_STMT);
+        self.amp();
         self.token(SEQ_KW, kw.len());
         self.ws();
         match kw {
@@ -878,20 +917,22 @@ impl Parser<'_> {
                 }
                 self.eol();
             }
+            "endbox" => self.eol(),
             _ => self.rest_of_line(TEXT),
         }
         self.finish();
     }
 
-    /// `FROM ARROW TO [MODIFIERS] [: TEXT]`, where an end may be `[`, `]`, or `?`. Consumes
+    /// `[&] FROM ARROW TO [MODIFIERS] [#COLOR] [: TEXT]`, where an end may be `[`, `]`, or `?`. Consumes
     /// nothing when the line has no arrow.
     fn message(&mut self) {
-        let r = self.rest();
+        let r = &self.rest()[self.amp_len()..];
         let line = &r[..crate::lines::line_len(r)];
         let Some((at, len)) = find_arrow(line) else {
             return;
         };
         self.start(MESSAGE_STMT);
+        self.amp();
         let from = &line[..crate::lines::trim_end_len(line, at)];
         match from {
             "[" => self.token(L_BRACKET, 1),
@@ -1062,6 +1103,14 @@ mod tests {
             tree("@startsdl\n@endsdl\n").1,
             ["`@startsdl` diagrams are not supported yet"]
         );
+        for (wrong, right) in [("um", "uml"), ("umll", "uml"), ("Mindmpa", "mindmap")] {
+            assert_eq!(
+                tree(&format!("@start{wrong}\nA -> B\n@enduml\n")).1,
+                [format!(
+                    "unknown diagram type `@start{wrong}`; did you mean `@start{right}`?"
+                )]
+            );
+        }
         // Line-read kinds hold one statement per line and end at any `@end...` line.
         let (t, d) = tree("@startuml\nstart\n:a;\n@enduml\n");
         assert!(d.is_empty(), "{d:?}");

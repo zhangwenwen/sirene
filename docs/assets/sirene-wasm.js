@@ -4,8 +4,9 @@
 // is a plain script that sets `globalThis.SireneWasm` (and `module.exports` under CommonJS).
 //
 //   var sirene = await SireneWasm.load(fetch("sirene.wasm"));
-//   var r = sirene.render(source, { format: "svg", lang: "mermaid", theme: "dark" });
+//   var r = sirene.render(source, { format: "svg", lang: "mermaid", theme: "light" });
 //   // r.ok, r.output (a string, or a Uint8Array for "png"), r.error, r.diagnostics, r.pages
+//   // r.diagnostics: [{ severity, line, column, message }], column in UTF-16 units from 1
 //   // options.font names a font family for the SVG's text, and options.fontSize sets its pixels.
 //   sirene.highlight(source, { lang: "mermaid" }); // [{ start, end, class }], to color source
 //   sirene.complete(source, offset, { lang: "mermaid" }); // [{ label, kind, detail, start, end }]
@@ -36,7 +37,11 @@
     options = options || {};
     var format = code(FORMATS, options.format || "svg", "format");
     var lang = code(LANGS, options.lang || "detect", "language");
-    var theme = code(THEMES, options.theme || "dark", "theme");
+    var theme = code(THEMES, options.theme || "light", "theme");
+    var size = options.fontSize || 0; // 0 is the default, as "" is for the other options.
+    if (size && !(size >= 4 && size <= 200)) {
+      throw new Error("sirene: fontSize is 4 to 200, not " + size);
+    }
     // A Visio .vsdx is binary: pass its bytes (a Uint8Array) with lang "visio", or let the
     // "PK" magic detect it. `page` (from 0) picks one of its pages; `pages` is the count.
     var bytes = typeof source === "string" ? new TextEncoder().encode(source) : new Uint8Array(source);
@@ -48,8 +53,10 @@
       new Uint8Array(x.memory.buffer, at, bytes.length).set(bytes);
       x.set_page(options.page || 0);
       var family = new TextEncoder().encode(options.font || "");
-      new Uint8Array(x.memory.buffer, x.font(family.length), family.length).set(family);
-      x.set_font_size(options.fontSize || 0);
+      // `font` may grow memory, detaching an earlier `memory.buffer`: call it first.
+      var fp = x.font(family.length);
+      new Uint8Array(x.memory.buffer, fp, family.length).set(family);
+      x.set_font_size(size);
       status = x.render(format, lang, theme);
       pages = x.page_count();
     } catch (e) {
@@ -129,8 +136,8 @@
   ].join(", ");
 
   // Replaces each diagram block under `scope` (default: the document) with an
-  // `<img class="sirene-diagram">` of its SVG, in `options.theme` (default "light"). A block
-  // sirene cannot draw stays as it is, with the error in its `data-sirene-error` attribute.
+  // `<img class="sirene-diagram">` of its SVG, with `options.theme`, `font`, and `fontSize` as for
+  // `render`. A block sirene cannot draw stays as it is, with the error in its `data-sirene-error` attribute.
   // Returns { drawn, failed: [{ element, error }] }.
   Sirene.prototype.renderAll = function (scope, options) {
     options = options || {};
@@ -143,7 +150,12 @@
       var lang = isCode ? el.className.match(/language-(\w+)/)[1] : "mermaid";
       var r;
       try {
-        r = self.render(el.textContent, { format: "svg", lang: lang, theme: options.theme || "light" });
+        r = self.render(el.textContent, {
+          lang: lang,
+          theme: options.theme,
+          font: options.font,
+          fontSize: options.fontSize,
+        });
       } catch (e) {
         r = { ok: false, error: e.message };
       }
@@ -168,8 +180,9 @@
     load: async function (source) {
       source = await source;
       var bytes = source;
-      if (typeof Response !== "undefined" && source instanceof Response) {
-        if (!source.ok) throw new Error("sirene: could not fetch " + source.url + ": " + source.status);
+      // A Response, whichever realm or fetch it comes from, or a Blob.
+      if (source && typeof source.arrayBuffer === "function") {
+        if (source.ok === false) throw new Error("sirene: could not fetch " + source.url + ": " + source.status);
         bytes = await source.arrayBuffer();
       }
       return new Sirene(await WebAssembly.compile(bytes));

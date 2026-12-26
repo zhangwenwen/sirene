@@ -1,7 +1,7 @@
 //! Sequence diagrams as text (MSEQ-4).
 
 use super::canvas::{Canvas, DOWN, Glyph, Line, UP, glyph};
-use super::{Options, draw_box, draw_lines, mathtext, width};
+use super::{Charset, Options, draw_box, draw_lines, mathtext, width};
 use crate::flowchart::Delim;
 use crate::layout::Rect;
 use crate::sequence::layout::{self, Placed, Sizes, Spacing};
@@ -88,6 +88,9 @@ fn header_size(kind: ParticipantKind, lines: &[String]) -> (i32, i32) {
     (w | 1, h)
 }
 
+/// The circle of a central connection (`()`), on the lifeline.
+const CIRCLE: Glyph = glyph('○', 'o');
+
 fn head_glyph(head: Head, rightward: bool) -> Option<Glyph> {
     match (head, rightward) {
         (Head::None, _) => None,
@@ -96,6 +99,12 @@ fn head_glyph(head: Head, rightward: bool) -> Option<Glyph> {
         (Head::Open, true) => Some(glyph('>', '>')),
         (Head::Open, false) => Some(glyph('<', '<')),
         (Head::Cross, _) => Some(glyph('×', 'x')),
+        (Head::HalfTop | Head::StickTop, true) | (Head::HalfBottom | Head::StickBottom, false) => {
+            Some(glyph('\\', '\\'))
+        }
+        (Head::HalfTop | Head::StickTop, false) | (Head::HalfBottom | Head::StickBottom, true) => {
+            Some(glyph('/', '/'))
+        }
     }
 }
 
@@ -154,7 +163,16 @@ pub fn render(seq: &Sequence, options: &Options) -> String {
         }
         _ => vec![text.to_owned()],
     };
-    let names: Vec<Vec<String>> = seq.participants.iter().map(|p| rows(&p.label)).collect();
+    // A stereotype (`«service»`) is written `<<service>>` in plain ASCII.
+    let plain = |l: &String| match options.charset {
+        Charset::Ascii => l.replace('«', "<<").replace('»', ">>"),
+        _ => l.clone(),
+    };
+    let names: Vec<Vec<String>> = seq
+        .participants
+        .iter()
+        .map(|p| rows(&p.label.iter().map(plain).collect::<Vec<_>>()))
+        .collect();
     let headers: Vec<(i32, i32)> = seq
         .participants
         .iter()
@@ -166,9 +184,12 @@ pub fn render(seq: &Sequence, options: &Options) -> String {
         .iter()
         .map(|e| match e {
             Event::Message(m) => rows(&label(m)),
+            Event::Note(n) if seq.math == Some(Delim::Latex) => {
+                mathtext::note_rows(&n.text, options.charset)
+            }
             Event::Note(n) => rows(&n.text),
-            Event::Start(kind, l) => rows(&[tab(*kind, l)]),
-            Event::Divider(l) => rows(&[divider(l)]),
+            Event::Start(b) => rows(&[tab(b.kind, &b.label)]),
+            Event::Divider(d) => rows(&[divider(&d.label)]),
             Event::Ref { text, .. } => rows(text),
             Event::Separator(t) if !t.is_empty() => one(&format!(" {t} ")),
             Event::Delay(Some(t)) if !t.is_empty() => one(&format!(" {t} ")),
@@ -299,8 +320,15 @@ pub fn render(seq: &Sequence, options: &Options) -> String {
             covered: 0,
         });
     }
-    let top = lives.iter().map(|life| life.y0).min().unwrap_or(0);
-    let bottom = lives.iter().map(|life| life.y1).max().unwrap_or(-1);
+    // Only the rows and columns the canvas keeps (ASCIIR-1 cut).
+    lives.retain(|life| (0..canvas.width()).contains(&life.col));
+    let top = lives.iter().map(|life| life.y0).min().unwrap_or(0).max(0);
+    let bottom = lives
+        .iter()
+        .map(|life| life.y1)
+        .max()
+        .unwrap_or(-1)
+        .min(canvas.height() - 1);
     for y in top..=bottom {
         let delay = row(y).is_some_and(|r| delayed[r]);
         for life in &mut lives {
@@ -330,10 +358,10 @@ pub fn render(seq: &Sequence, options: &Options) -> String {
 
     // Frames, inner ones last so their tabs show.
     for f in l.frames.iter().rev() {
-        let Event::Start(kind, _) = &seq.events[f.event] else {
+        let Event::Start(block) = &seq.events[f.event] else {
             continue;
         };
-        let line = if *kind == BlockKind::Rect {
+        let line = if block.kind == BlockKind::Rect {
             Line::Dotted
         } else {
             Line::Light
@@ -371,7 +399,13 @@ pub fn render(seq: &Sequence, options: &Options) -> String {
                     canvas.vline(end, row, bottom, line);
                     canvas.hline(x0, end, bottom, line);
                     if let Some(g) = head_glyph(m.arrow.head, false) {
-                        canvas.arrow(x0 + 1, bottom, g);
+                        let at = if m.arrow.reversed { row } else { bottom };
+                        canvas.arrow(x0 + 1, at, g);
+                    }
+                    for (circle, y) in m.circles.into_iter().zip([row, bottom]) {
+                        if circle {
+                            canvas.arrow(x0, y, CIRCLE);
+                        }
                     }
                     for (i, t) in lines.iter().enumerate() {
                         canvas.text(x0 + 2, c(label_y) + i as i32, t);
@@ -379,17 +413,22 @@ pub fn render(seq: &Sequence, options: &Options) -> String {
                 } else {
                     let rightward = x1 > x0;
                     let step = if rightward { 1 } else { -1 };
-                    // Up to the target's lifeline, not into it; from the sender's when the
-                    // arrow points both ways.
-                    let start = if m.arrow.both { x0 + step } else { x0 };
-                    let end = x1 - step;
+                    // Up to the lifeline a head points at, not into it.
+                    let at_start = m.arrow.both || m.arrow.reversed;
+                    let start = if at_start { x0 + step } else { x0 };
+                    let end = if m.arrow.reversed { x1 } else { x1 - step };
                     canvas.hline(start.min(end), start.max(end), row, line);
-                    if let Some(g) = head_glyph(m.arrow.head, rightward) {
+                    if !m.arrow.reversed
+                        && let Some(g) = head_glyph(m.arrow.head, rightward)
+                    {
                         canvas.arrow(x1 - step, row, g);
                     }
-                    if m.arrow.both
-                        && let Some(g) = head_glyph(m.arrow.head, !rightward)
-                    {
+                    for (circle, x) in m.circles.into_iter().zip([x0, x1]) {
+                        if circle {
+                            canvas.arrow(x, row, CIRCLE);
+                        }
+                    }
+                    if at_start && let Some(g) = head_glyph(m.arrow.head, !rightward) {
                         canvas.arrow(x0 + step, row, g);
                     }
                     let left = x0.min(x1);
@@ -404,11 +443,7 @@ pub fn render(seq: &Sequence, options: &Options) -> String {
                 draw_lines(&mut canvas, &labels[k], r.x + 1, r.w - 2, r.y + 1);
             }
             (Placed::Note { y, h, .. }, Event::Ref { participants, .. }) => {
-                let over = Note {
-                    side: NoteSide::Over,
-                    participants: participants.clone(),
-                    text: Vec::new(),
-                };
+                let over = Note::new(NoteSide::Over, participants.clone(), Vec::new());
                 let r = note_rect(&over, &cols, sizes.events[k].0 as i32, c(y), h as i32);
                 canvas.clear(r.x, r.y, r.right(), r.bottom());
                 draw_box(&mut canvas, r, Line::Light);
@@ -481,17 +516,18 @@ mod tests {
 
     #[test]
     fn labels() {
+        let three = Some(crate::sequence::Number::whole(3));
         let m = |text: &[&str], number| Message {
-            from: 0,
-            to: 1,
-            arrow: crate::sequence::Arrow::parse("->>").unwrap(),
-            text: text.iter().map(|s| (*s).to_owned()).collect(),
-            activate: false,
-            deactivate: false,
             number,
+            ..Message::new(
+                0,
+                1,
+                crate::sequence::Arrow::parse("->>").unwrap(),
+                text.iter().map(|s| (*s).to_owned()).collect(),
+            )
         };
-        assert_eq!(label(&m(&["hi"], Some(3))), ["3. hi"]);
-        assert_eq!(label(&m(&[], Some(3))), ["3."]);
+        assert_eq!(label(&m(&["hi"], three)), ["3. hi"]);
+        assert_eq!(label(&m(&[], three)), ["3."]);
         assert!(label(&m(&[""], None)).is_empty());
         assert_eq!(tab(BlockKind::Loop, ""), "loop");
         assert_eq!(tab(BlockKind::Alt, "ok"), "alt [ok]");
@@ -504,5 +540,33 @@ mod tests {
             header_size(ParticipantKind::Actor, &["a".to_owned()]),
             (3, 4)
         );
+    }
+
+    /// A drawing cut to the canvas still has its lifelines and messages in the kept rows;
+    /// rows past the cut are not drawn.
+    #[test]
+    fn a_cut_drawing_draws_the_kept_rows() {
+        let n = 600;
+        let mut src = "sequenceDiagram\n".to_owned();
+        for i in 0..n {
+            src.push_str(&format!("participant P{i}\n"));
+        }
+        for _ in 0..n {
+            src.push_str(&format!("P0->>P{}: m\n", n - 1));
+        }
+        let (seq, d) = crate::sequence::parse(&src).lower();
+        assert!(d.is_empty(), "{d:?}");
+        let out = render(&seq, &Options::ASCII);
+        let lines: Vec<&str> = out.lines().collect();
+        let (last, body) = lines.split_last().unwrap();
+        assert!(last.starts_with("... cut off"), "{last}");
+        // Every participant's lifeline reaches the last kept rows, each crossed by a message
+        // there or running on.
+        let tail = &body[body.len() - 4..];
+        for row in tail {
+            let marks = row.chars().filter(|c| matches!(c, '|' | '+')).count();
+            assert!(marks >= n - 1, "{marks} {row}");
+        }
+        assert!(tail.iter().any(|r| r.contains("-->") || r.contains("->")));
     }
 }

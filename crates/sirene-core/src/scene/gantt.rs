@@ -25,6 +25,8 @@ const PAD: f32 = 8.0;
 const MIN_LEFT: f32 = 75.0;
 /// Height of an axis's labels, and of the `vert` labels.
 const LABEL_H: f32 = 22.0;
+/// The widest today marker a `stroke-width` style sets.
+const MAX_STROKE: f32 = 100.0;
 
 struct Painter<'a, M> {
     metrics: &'a M,
@@ -183,7 +185,10 @@ fn today_stroke(marker: &TodayMarker) -> Option<Stroke> {
                         }
                     }
                     "stroke-width" => {
-                        if let Ok(w) = v.trim_end_matches("px").parse::<f32>() {
+                        // A width that is not finite or out of range keeps the default.
+                        if let Ok(w) = v.trim_end_matches("px").parse::<f32>()
+                            && (0.0..=MAX_STROKE).contains(&w)
+                        {
                             stroke.width = w;
                         }
                     }
@@ -310,6 +315,29 @@ pub fn gantt(gantt: &Gantt, metrics: &impl TextMetrics, theme: &Theme) -> Scene 
             );
         }
     }
+    // Colored days, runs of one color as one rectangle. The color is half as strong as a
+    // bar's, so the names drawn over it can be read on either theme.
+    let (first, last) = (t0.div_euclid(DAY), (t1 - 1).max(t0).div_euclid(DAY));
+    let mut colored = gantt.day_colors.range(first..=last).peekable();
+    while let Some((&day, color)) = colored.next() {
+        let mut end = day;
+        while colored
+            .next_if(|&(&n, c)| n == end + 1 && c == color)
+            .is_some()
+        {
+            end += 1;
+        }
+        let (a, b) = (x(day * DAY).max(x0), x((end + 1) * DAY).min(x1));
+        if let Some(c) = parse_color(color).filter(|_| b > a) {
+            let b = BoxF {
+                x: a,
+                y: rows_top,
+                w: b - a,
+                h: rows_bottom - rows_top,
+            };
+            p.rect(b, c.with_alpha(0x80).over(theme.background));
+        }
+    }
     // Grid lines and tick labels.
     let grid = Stroke {
         width: 1.0,
@@ -347,7 +375,11 @@ pub fn gantt(gantt: &Gantt, metrics: &impl TextMetrics, theme: &Theme) -> Scene 
         for &i in &grow.tasks {
             let task = &section.tasks[i];
             p.owner = Owner::Node(firsts[grow.section] + i);
-            let (fill, line) = task_colors(theme, task.tags);
+            let (mut fill, mut line) = task_colors(theme, task.tags);
+            if let Some((f, l)) = &task.colors {
+                fill = parse_color(f).unwrap_or(fill);
+                line = l.as_deref().and_then(parse_color).unwrap_or(theme.edge);
+            }
             let stroke = Stroke {
                 width: 1.5,
                 color: line,
@@ -466,6 +498,17 @@ mod tests {
         assert_eq!(s.color, Color::rgb(0x0000ff).with_alpha(128));
         let d = today_stroke(&TodayMarker::Default).unwrap();
         assert_eq!(d.color, Color::rgb(0xff0000));
+    }
+
+    #[test]
+    fn out_of_range_today_widths_keep_the_default() {
+        let default = today_stroke(&TodayMarker::Default).unwrap().width;
+        for w in ["1e30", "-5px", "NaN", "inf"] {
+            let s = today_stroke(&TodayMarker::Style(format!("stroke-width:{w},stroke:#00f")));
+            assert_eq!(s.unwrap().width, default, "{w}");
+        }
+        let s = today_stroke(&TodayMarker::Style("stroke-width:0".to_owned()));
+        assert_eq!(s.unwrap().width, 0.0);
     }
 
     #[test]

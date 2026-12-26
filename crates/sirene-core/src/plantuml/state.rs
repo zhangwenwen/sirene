@@ -10,6 +10,7 @@ use super::link::{self, Link};
 use crate::diagnostic::Diagnostic;
 use crate::flowchart::{Edge, Flowchart, Label, Node, Note, Row, Shape, Style, Subgraph};
 use crate::lines::MAX_DEPTH;
+use crate::state::shown;
 use crate::syntax::SyntaxNode;
 
 pub(crate) const STATEMENT: &str =
@@ -102,6 +103,9 @@ fn stereotype_shape(s: &str, name: &str) -> Option<(Shape, Label)> {
         "history" => (Shape::Circle, Label::plain("H")),
         "history*" => (Shape::Circle, Label::plain("H*")),
         "entrypoint" | "exitpoint" => (Shape::Circle, Label::plain(name)),
+        "inputpin" | "outputpin" | "expansioninput" | "expansionoutput" => {
+            (Shape::Rect, Label::plain(name))
+        }
         _ => return None,
     })
 }
@@ -239,7 +243,7 @@ impl Lower {
             self.describe(&id, text);
             return;
         }
-        self.error(line.range, STATEMENT);
+        self.error(line.range, lines::unread(&line.text, STATEMENT));
     }
 
     /// `--` or `||` in a composite state starts a concurrent region (PSTA-5).
@@ -381,11 +385,19 @@ impl Lower {
                 break;
             } else {
                 let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                self.warn(
-                    line.range_of(&rest[..end]),
-                    format!("`{}` is not drawn; ignoring it", &rest[..end]),
-                );
+                let word = &rest[..end];
                 rest = rest[end..].trim_start();
+                if rest.is_empty() && lines::is_arrow(word) {
+                    self.error(
+                        line.range_of(word),
+                        format!("expected a name after `{word}`"),
+                    );
+                } else {
+                    self.warn(
+                        line.range_of(word),
+                        format!("`{word}` is not drawn; ignoring it"),
+                    );
+                }
             }
         }
     }
@@ -444,13 +456,19 @@ impl Lower {
         let Some(stmt) = lines::note(line, cursor, &mut self.d) else {
             return;
         };
-        let (side, target, text, range) = match stmt {
-            NoteStmt::Free { id, text, range } => {
+        let (side, target, text, styles, range) = match stmt {
+            NoteStmt::Free {
+                id,
+                text,
+                styles,
+                range,
+            } => {
                 let id = id.unwrap_or_else(|| format!("note:{}", self.chart.nodes.len()));
                 let scope = self.scope();
                 let i = self.node(&id, &scope, Shape::Note, Label::default());
                 self.chart.nodes[i].label = Label::plain(text);
                 self.chart.nodes[i].shape = Shape::Note;
+                self.chart.nodes[i].styles.extend(styles);
                 self.chart.nodes[i].mentions.push(range);
                 return;
             }
@@ -464,8 +482,9 @@ impl Lower {
                 side,
                 target,
                 text,
+                styles,
                 range,
-            } => (side, target, text, range),
+            } => (side, target, text, styles, range),
         };
         let target = target.and_then(|t| name(&t).map(|n| n.0));
         let target = match target.or_else(|| self.last.clone()) {
@@ -485,6 +504,7 @@ impl Lower {
             target,
             side,
             label: Label::plain(text),
+            styles,
             range,
         });
     }
@@ -555,7 +575,8 @@ impl Lower {
                     e.range,
                     format!(
                         "transitions between concurrent regions are not supported; ignoring `{} --> {}`",
-                        e.from, e.to
+                        shown(&e.from),
+                        shown(&e.to)
                     ),
                 ));
             } else {
@@ -665,12 +686,13 @@ mod tests {
         assert_eq!(g.notes.len(), 2);
         assert_eq!(g.edges[0].label.as_ref().unwrap().text, "go");
         assert_eq!(g.node("N").unwrap().shape, Shape::Note);
-        let (_, d) = lower_src("state A {\n}\n}\nwhat\nstate B <<sdlreceive>>\nstate C {");
+        let (_, d) = lower_src("state A {\n}\n}\nwhat\nB -->\nstate B <<sdlreceive>>\nstate C {");
         assert_eq!(
             d,
             [
                 "`}` without a `{` to close",
                 STATEMENT,
+                "expected a name after `-->`",
                 "`<<sdlreceive>>` states are not supported; drawing a plain state",
                 "unclosed state `C`: expected `}`",
             ]

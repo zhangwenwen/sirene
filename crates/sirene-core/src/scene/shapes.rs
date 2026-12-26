@@ -337,6 +337,8 @@ pub(super) struct Outline {
     pub parts: Vec<Vec<Segment>>,
     /// Extra strokes drawn over the body.
     pub lines: Vec<Vec<Segment>>,
+    /// Extra strokes drawn over the body with a 3 px dash and gap.
+    pub dashed: Vec<Vec<Segment>>,
     /// Extra shapes filled with the stroke color.
     pub dots: Vec<Vec<Segment>>,
     /// The body's boundary as a polygon, for clipping edges.
@@ -528,11 +530,8 @@ pub(super) fn outline(shape: Shape, b: BoxF) -> Outline {
         Geo::Collapsed => {
             // A dashed rule above the indicator row, then three dots centered in it.
             let rule = bottom - COLLAPSED_PAD - COLLAPSED_ROW;
-            let mut at = x + 8.0;
-            while at < r - 8.0 {
-                out.lines
-                    .push(line((at, rule), ((at + 3.0).min(r - 8.0), rule)));
-                at += 6.0;
+            if x + 8.0 < r - 8.0 {
+                out.dashed.push(line((x + 8.0, rule), (r - 8.0, rule)));
             }
             for k in [-1.0, 0.0, 1.0] {
                 out.dots.push(ellipse(
@@ -548,14 +547,21 @@ pub(super) fn outline(shape: Shape, b: BoxF) -> Outline {
     out.boundary = if !out.boundary.is_empty() {
         std::mem::take(&mut out.boundary)
     } else if geo(shape) == Geo::Actor {
-        // Edges meet the figure, not the label below it.
+        // Edges from the side meet the figure, and those from below stop at the label.
         let o = figure_origin(b);
         let (l, t) = (o.x - FIGURE_W / 2.0, b.y + ACTOR_PAD);
         let (r, bottom) = (o.x + FIGURE_W / 2.0, t + FIGURE_H);
+        let label = text_box(shape, b);
+        let (ll, lr) = (label.x + ACTOR_PAD, label.right() - ACTOR_PAD);
+        let lb = label.bottom().max(bottom) + 2.0;
         vec![
             Pt::new(l, t),
             Pt::new(r, t),
             Pt::new(r, bottom),
+            Pt::new(lr.max(r), bottom),
+            Pt::new(lr.max(r), lb),
+            Pt::new(ll.min(l), lb),
+            Pt::new(ll.min(l), bottom),
             Pt::new(l, bottom),
         ]
     } else if out.body.is_empty() {

@@ -17,8 +17,9 @@ the scene on that side, with 4px around a label.
 ## DISPLA-2 Primitives
 
 An element is a path or one line of text. A path is a list of segments (move, line, elliptical
-arc with SVG flag semantics, cubic Bezier, close) with an optional fill and an optional stroke
-(width, color, optional dash and gap). Text is one run on a line, centered on a point both ways,
+arc with SVG flag semantics, cubic Bezier, close) with an optional fill, an optional stroke
+(width, color, optional dash and gap), and an optional clip rectangle that moves with the path
+when the scene grows. Text is one run on a line, centered on a point both ways,
 with a size, color, and style (bold, italic). A label line with markdown emphasis is several runs
 laid out left to right and centered together. Labels wider than 200px wrap at spaces (a longer
 word keeps its own line); a diamond or triangle whose one-line label is wider than 120px wraps
@@ -47,14 +48,17 @@ variant.
 Node, edge, and subgraph styles apply `fill`, `stroke`, `stroke-width`, `stroke-dasharray`, and
 `color` (text). Precedence, lowest first: for nodes, `classDef default`; for edges,
 `linkStyle default`; then the item's classes in order; then its own `style` or `linkStyle`
-declarations. Colors may be `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, a common
-CSS name, `none`, or `transparent`. Unknown properties and unparsable values are ignored. A
+declarations. Colors may be `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()` and `hsl()`
+(also `rgba()` and `hsla()`; with commas, or with spaces and `/` before an alpha), a CSS color
+name, `none`, or `transparent`. Unknown properties and unparsable values are ignored. A
 `stroke-width` over 32px is drawn 32px wide, so a source cannot make a line and its markers
 larger than any drawing. A
 `stroke-dasharray` whose dash and gap together are under 1 unit draws a solid line, so a source
 cannot make an edge into millions of dashes. A node or subgraph with a `fill` and no `color`
 keeps the theme's text color where it reads on the fill (contrast at least 3:1) and otherwise
-takes the light or dark theme's text color, whichever contrasts more.
+takes the light or dark theme's text color, whichever contrasts more. Text over a palette color
+(pie slices, timeline and mindmap sections, git branches, Gantt bars) is white at 3:1 or more and
+near-black otherwise.
 
 ## DISPLA-7 Shapes
 
@@ -67,8 +71,9 @@ visible border; braces and hourglasses clip to their box.
 
 Clusters paint first, outer before inner, with their titles; then edges; then nodes; then edge
 labels on an opaque background. Edges are orthogonal paths with rounded corners; a short jog
-between two parallel runs is drawn as one S-curve, and a jog under 2px at either end of an edge
-is dropped so near-aligned nodes connect straight. A jog near an arrowhead moves back (or merges
+between two parallel runs is drawn as one S-curve, and a jog at either end of an edge that is
+under a tenth of the shape's size across it (at least 2px, at most 6px, and 2px at a record field
+or compass point) is dropped so near-aligned nodes connect straight. A jog near an arrowhead moves back (or merges
 with the jog before it) so the head sits on a straight run. Arrowheads are filled triangles, filled
 circles, or crosses, scaled with the stroke width. Normal edges are 1.5px, thick 3.5px, dotted
 2px dashed; invisible edges and their labels are not drawn. A diagram title is centered above
@@ -79,26 +84,41 @@ the drawing.
 `scene::svg::write` writes a scene as a standalone SVG document with a background rect, one
 `path` per path element, and one `text` per text element (anchored at its center). Numbers have
 at most two decimals; translucent colors use `fill-opacity`/`stroke-opacity`; bold and italic
-runs carry `font-weight="bold"` and `font-style="italic"`; text is XML-escaped.
+runs carry `font-weight="bold"` and `font-style="italic"`; text is XML-escaped. The root has
+`xml:space="preserve"`, so text keeps the runs of spaces it was measured with. A path with a clip
+rectangle refers to a `clipPath` whose id starts with `sirene-` and a hash of the document's
+elements, so SVGs inlined in one HTML page do not share ids unless they draw the same.
 
 ## DISPLA-10 Hit testing
 
 `Scene::hit(point, slop)` returns the owner of the topmost element drawn at a point: a filled path
-that contains it (even-odd), or a stroked path within `slop` plus half the stroke width. Text and
-the diagram's own elements (its title) are never hit, so a label hits the shape or label
-background under it. `Scene::bounds(owner)` is the bounding box of an owner's paths. Tests: unit
-tests in `crates/sirene-core/src/scene/hit.rs`.
+that contains it (even-odd), or a stroked path within `slop` plus half the stroke width. A path
+with neither fill nor stroke (the box behind a brace) is a hit area and counts as filled. A path
+with a clip rectangle is hit only inside it. Text and the diagram's own elements (its title) are
+never hit, so a label hits the shape or label background under it. `Scene::bounds(owner)` is the
+bounding box of an owner's paths, each cut to its clip rectangle. Tests: unit tests in
+`crates/sirene-core/src/scene/hit.rs`.
 
 ## DISPLA-11 PNG
 
 With the `png` feature, `scene::png::write(scene, options)` draws a scene's SVG (DISPLA-9) into an
 RGBA PNG of `ceil(width * scale)` by `ceil(height * scale)` pixels, with all text
 in the embedded Noto Sans Regular, Bold, Italic, and Bold Italic (`crates/sirene-core/fonts`,
-SIL OFL 1.1). No system fonts are read, so the output is the same on every machine; characters
-Noto Sans lacks are not drawn. `png::FontMetrics` measures text with the face of each run's
-style (DISPLA-4), using `Approx` for characters it
-lacks. A scale that is not finite and positive, an image over 16384 pixels on a side, or a scene
-with no area is an error. Tests: `crates/sirene-core/tests/png.rs`.
+SIL OFL 1.1). A character Noto Sans lacks is drawn in the first of these that has it, and the text
+beside it stays in Noto Sans:
+
+1. KaTeX Main and AMS, with the `math` feature: arrows, relations, check marks.
+2. The installed font that has the most of the drawing's remaining characters, preferring an
+   upright, regular, sans-serif face, and for Han characters the Japanese or Korean face when the
+   drawing has kana or Hangul: CJK, Hebrew, emoji, and the rest. A wasm module has none.
+
+Text the embedded fonts cover reads no installed font, so its image is the same on every machine.
+`png::missing_glyphs(scene, font)` lists the characters no font has, which are drawn as empty
+boxes; `sirene png` and the wasm module warn about them. `png::FontMetrics` measures text with the
+face of each run's style (DISPLA-4), then KaTeX Main and AMS, using `Approx` for characters they
+lack. A scale that is not finite and positive, an image over 16384 pixels on a side, or a scene
+with no area is an error. Tests: `crates/sirene-core/tests/png.rs`,
+`scene/fallback.rs`, and `png_names_characters_no_font_has` in `crates/sirene/tests/cli.rs`.
 
 ## DISPLA-12 PNG quality
 
@@ -118,5 +138,5 @@ unknown family are errors. `font::families()` lists the installed families. A `F
 `TextMetrics`: it measures each character with the family's face nearest the style, using `Approx`
 for characters the family lacks. `svg::write_with_font` puts the quoted family before the default
 fonts in the root `font-family`; the file does not embed it. `png::write_with_font` draws with the
-family's faces, and with the embedded fonts for characters it lacks. `Theme::with_font_size` sets
+family's faces, and with the fonts of DISPLA-11 for characters it lacks. `Theme::with_font_size` sets
 the text size and scales the line height with it. Tests: `crates/sirene-core/tests/font.rs`.

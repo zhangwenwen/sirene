@@ -6,6 +6,158 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
+### Changed
+
+- `sirene-core`: the `flowchart` model, the `scene` display list and `Theme`, and the `ascii` and `png` options are `#[non_exhaustive]`, so later fields and variants are not breaking. Match them with a `_` arm or `..`, and build them with the new `Scene::new`, `Element::new`, `Primitive::path`, `Primitive::text`, `scene::Stroke::new`, `Label::markdown`, `ascii::Options::new`, and `png::Options::with_scale`.
+- `markdown::mermaid_blocks` is now `markdown::diagram_blocks`, as it also finds DOT and PlantUML blocks; the old name is deprecated.
+- The `sequence` model's structs and `Event` are `#[non_exhaustive]` and gain colors; `Event::Start` and `Event::Divider` hold a `Block` and a `Divider`, and `Event::Activate` the bar's color.
+- `flowchart::Parse::syntax`, `flowchart::formula`, `flowchart::clean`, `flowchart::Measure`, `Flowchart::layout_graph`, `Flowchart::placed_notes`, `diagram::DRAWN`, and `diagram::NO_TEXT_FORM` are hidden from the docs and not covered by semver.
+- JavaScript library: `render` draws in the `light` theme by default, as `renderAll` and the CLI do; it was `dark`.
+- `check --json` gives the name of a file it cannot read, or a directory without diagrams, as `file`; it was `null`.
+- `--watch` on stdin and `ascii` or `text` on a directory exit 2, as other usage errors do, and `--link` with an input that is not Markdown is a usage error instead of being ignored.
+- JavaScript library: a `fontSize` outside 4 to 200 throws; it was ignored.
+- Clearer errors for common mistakes: a misspelled diagram type or `@start...` line (which names the one it is like), a missing `@startuml`, a Markdown fence, `A -> B` in a flowchart, and unquoted text with brackets (`A[f(x)]`), whose text and edges are now read.
+- An unclosed block, note, or attribute list is one error on what opens it, as in flowcharts; it was at the end of the file, sometimes with others after it. A DOT attribute list without its `]` ends before the next statement.
+- DOT `a --> b`, `a => b`, `a -> b, c`, and names without quotes (`my-node`, `a.b`) are one error that names the fix, and are read as meant.
+- An unknown `@{ shape }` name and a PlantUML Gantt clause that cannot be read name what they are like or what is expected.
+
+### Added
+
+- Mermaid sequence half arrows (`-|\`, `-|/`, `-\\`, `-//`, dotted with `--`), the reversed ones (`/|-` and the like), central connections (`A->>()B`), and decimal `autonumber` starts and steps. PlantUML's half heads and `o` ends draw the same way instead of as open and filled heads.
+- Mermaid ER `subgraph ... end`, nested, with titles, directions, styles, and relationships to a subgraph; cardinalities such as `1--o{` and `u--o{`; several classes in `class A,B x,y` and `A:::x,y`; types with spaces.
+- Mermaid class `class A <<interface>>`, `class A["Label"]:::name`, `namespace N["Label"]`, and notes and labels over several lines.
+- `class a, b x, y` takes spaces and several classes in state, requirement, and block diagrams.
+- Mindmap shapes whose text runs over several lines, and architecture diagrams with `title` on the header line and escaped quotes in labels.
+- Frontmatter indented as a whole is read.
+- `@{ shape }` takes the names Mermaid reads and does not document: `note`, `choice`, `state`, `anchor`, and `doublecircle`.
+- PlantUML association classes (`(A, B) .. C`), and the lollipop ends `()` and `0`.
+- DOT record nodes are drawn as Graphviz lays them out: fields across in top-down graphs and stacked in left-right ones, turned by `{...}`, with edges to a port joining its field in every direction.
+- DOT `\l` and `\r` align label lines in boxes and records; `shape=polygon` with `sides`, `house`, `invhouse`, and `style="setlinewidth(N)"` are read.
+- PlantUML text reads Creole everywhere: bold, italic, and `<color:red>` in sequence text and class members, colors in other labels, and headings, lists, and table rows in labels and notes, whose lines are aligned at their left. `<U+2713>` and `<:1f600:>` are characters.
+- PlantUML sequence diagrams: colors of participants, arrows, activation bars, notes, and frames, `bold`, `dashed`, and `dotted` arrows, participant stereotypes, and `&` before a message or note to draw it in the row of the one before it.
+- Colors of PlantUML notes in class, state, component, and activity diagrams (`note right of A #red`, `skinparam noteBackgroundColor`), and of activity tests, loops, partitions, and swimlanes (`#pink:if (a)`, `partition #cyan P`).
+- PNGs draw characters the embedded font lacks: arrows, relations, and check marks in the embedded formula fonts, and Chinese, Japanese, Korean, Hebrew, emoji, and others in an installed font. They were empty boxes. `sirene png`, the app, and the JavaScript library warn about characters no font has, and `scene::png::missing_glyphs` lists them.
+- Label formulas in every language, and PlantUML `@startlatex`, warn about characters the math fonts lack.
+- `sirene lsp` renames nodes, clusters, participants, and git branches, and highlights a name's mentions. A rename that would change the diagram is refused. `sirene_core::ide::rename` and `renamable` do the same.
+- `@jaemk/sirene` and the `sirene-wasm` tarball include TypeScript types.
+- JavaScript library: `renderAll` takes `font` and `fontSize`, and `load` takes any `Response`-like object or a `Blob`.
+- PlantUML Gantt colors of tasks (`[A] is colored in Lavender/LightBlue`) and days (`2026-01-05 to 2026-01-09 are colored in red`, `then 5 days are ...`, `saturday are ...`), and mindmap node colors and `#` lines.
+- PlantUML `<<inputPin>>`, `<<outputPin>>`, `<<expansionInput>>`, and `<<expansionOutput>>` states, and the builtins `%strpos`, `%chr`, `%ord`, `%mod`, `%dec2hex`, `%hex2dec`, `%boolval`, `%n`, and `%breakline`.
+- PlantUML `@startfiles` reads indented names and the output of `tree` (Unix and Windows), with `:::highlight`, `icon(name)`, and `## text` after a name, and `endbox` closes a `box`.
+
+### Fixed
+
+- Labels at the ends of an edge (multiplicities such as `"1" --> "0..*"`, DOT `headlabel`) no longer run under the edge's label, into each other, or across lines: the layout keeps room for them.
+- A quadrant chart's point names no longer cover each other, other points, or the labels: a name moves above or beside its point.
+- A venn label too long for its region is wrapped to it, and drawn smaller if needed, instead of running over other labels.
+- A PlantUML Salt menu bar has room around its entries, and tabs stay inside their grid.
+- PlantUML class links and notes that name a member (`A::id --> B::owner`, `note right of A::id`, `user --> Map::key`) join its class, at the member's row in a left-right diagram, instead of drawing a new class.
+- An edge below an actor stops at the actor's name instead of running through it.
+- The label of a PlantUML timing message is beside its arrow in a lane of its own, clear of the signals' lines, and the bullet of a list item in a legend is not in the style of the bold or underlined text after it.
+- PlantUML `%newline()` breaks the line inside its message, label, or note instead of cutting the statement in two.
+- Text on pie slices, timeline and mindmap sections, git branches, treemap boxes, and Gantt bars is dark where white has a contrast under 3:1, and a venn label is in the text color where its set's color has.
+- PlantUML `!pragma`, `skinparam shadowing false`, `allowmixing`, and `set separator none`, which change nothing here, no longer warn, and `//` comments in nwdiag are read.
+- DOT attributes that change nothing here (`URL`, `tooltip`, `size`, `dpi`, and the `pos` and `bb` Graphviz writes into its output) no longer warn.
+- PlantUML `sprite` definitions are skipped with a warning instead of read as statements, and icons and sprites in text (`<&key>`, `<$name>`) are left out with a warning instead of printed.
+- A PlantUML `box` inside another `box` is a warning and its participants stay in the outer one; it was an error that split the outer box.
+- `**` and `//` with no closing marker stay text in PlantUML labels (`2 ** 3`).
+- Every CSS color name (`lightcyan`, `orchid`, `skyblue`, ...), `hsl()`, and `rgb()` with spaces or percentages are read; only 37 names were. In PlantUML, `green`, `gray`, `maroon`, and `purple` are the CSS colors, not X11's.
+- Nested `rect` blocks in a sequence diagram: the outer one no longer covers the inner one.
+- Edges with ports are ordered by where the ports are, so a node's edges cross less.
+- Ports of a DOT table with an empty first row join the right rows.
+- Renaming a DOT record node in the editor no longer drops its other fields.
+- References find a name in `style`, `class`, `click`, and note statements, skip titles, frame labels, and note bodies, and give only the name in PlantUML instead of its whole statement.
+- Font Awesome icons in labels (`fa:fa-car Car`) are left out with a warning instead of printed as text; a label with nothing else shows the icon's name.
+- Edges between shapes a few pixels out of line are drawn straight instead of with a small bend.
+- Railroad rule names no longer touch the drawing's left edge, and a packet field's word that is a little too long for its bits is drawn smaller instead of broken.
+- `sirene lsp` lists `[*]` states, notes, and activity steps by their text instead of made-up ids such as `note:0`.
+- With `--font`, a character the font lacks no longer changes the font of the text beside it in a PNG.
+- A gantt task whose end cannot be read is drawn with no duration and a warning, as in Mermaid, and a repeated task id is a warning; both tasks were left out before. A `%%` comment after a task's data is not part of its end.
+- An `autonumber` badge no longer covers the head of a two-headed arrow, and fits numbers of four or more digits.
+- Parsing no longer slows down with many distinct names that start alike (`n1`, `n2`, ...): a pie chart of 1,000,000 slices is read a third faster, in linear time.
+- `hide empty description` and `scale N width` in a state diagram, and a data block's `{` on its own line in an event model, are no longer errors.
+
+## [0.11.0] - 2026-12-16
+
+### Changed
+
+- `sirene_core::ascii`'s per-diagram renderers (`ascii::pie`, `ascii::sequence`, ...),
+  `ascii::decorated`, and `ascii::CONFIG` are hidden from the docs and not covered by semver;
+  `Diagram::ascii` and `ascii::render` draw text.
+
+### Fixed
+
+- The AppImage build downloads musl's source from Alpine's distfiles when musl.libc.org does not answer.
+- Layout assigns edge tracks in near-linear time: dense graphs (every node of one rank to every node of the next), stars, and nwdiag networks no longer take minutes.
+- SVG clip path ids are unique per drawing, so two inlined drawings with formulas no longer clip each other; SVG and PNG text keeps runs of spaces.
+- JSON and YAML tables with many nested values, long wrapped labels, text sequence notes with combining marks, repeated notes on one side of a node, and many overlapping text edges no longer grow quadratically.
+- Block diagrams bound `padding` and report a drawing too large to draw instead of overflowing; architecture edges and `in` find services and groups declared further down, and edge labels get room between boxes.
+- Mermaid class namespaces, use case boundaries, journey actors, and xychart series lower in linear time.
+- A sequence frame holds a participant created inside it; quadrant axis arrows are ASCII under `--charset ascii`; treemap text leaves out empty sections; venn `text` naming an undeclared set is an error.
+- Nested `\pmb`, many dashed table rules, and AsciiMath `text(...)` retries are bounded by the formula's work limits instead of running for minutes or exhausting memory; an unclosed `\verb` no longer makes lexing quadratic.
+- A `.tex` file that starts with a byte order mark reads its `$$...$$` wrapper.
+- Text in scripts the math fonts lack (Cyrillic, CJK, and others) gets a warning naming the characters instead of drawing nothing silently.
+- ASCII formulas convert `in`, `cm`, `mm`, and other absolute units, draw `\not` before wide characters without an extra cell, and draw the outer and ragged-row rules of arrays.
+- `\cr` and `\def` at the start of a table body now apply inside the table; `mspace(1em)` is 18mu.
+- Mirrored glyphs stay inside their node's box.
+- The install script uses the glibc build only when a release lists no musl build; a failed download is now an error instead of a switch to the glibc build. Ctrl-C now removes its temporary files under `dash`.
+- The PlantUML preprocessor bounds nested expressions (no stack overflow), define and `!includedef` chains, unclosed calls, nested `!if`, and the memory held by variables.
+- PlantUML directives inside `/' ... '/` comments are ignored; one-line `!function $f($a) !return ...` works; an unclosed `!if` and an unknown `%builtin(...)` in text are reported.
+- Creole tags before non-ASCII text are recognized.
+- PlantUML JSON, YAML, and regex bodies lower in linear time.
+- PlantUML object fields containing `(` are kept; `extends`/`implements` with generic arguments make one parent.
+- PlantUML gantt dates must be full dates; timing dates past the month's end are errors.
+- Editing PlantUML use case, component, and deployment diagrams quotes ids containing `-`, labels `-up->` links, and keeps actor styles.
+- A PlantUML sequence participant named like a keyword (`File`, `Node`, `State`) no longer turns the diagram into another kind.
+- PlantUML `%builtin(...)` calls in text are evaluated without other preprocessor lines; repeated string appends and timing `has` lists no longer grow quadratically.
+- PlantUML timing `analog ... between LOW and HIGH as ID` reads the id.
+- PlantUML blocks past 64 deep report one error and skip to their closer; Salt keeps drawing the rest.
+- `skinparam linetype` is a warning instead of silently ignored.
+- The release workflow publishes to npm before it moves `main` to the next `-dev` version, so a failed npm publish can be retried.
+- Gantt `excludes` dates and week `tickInterval` no longer make large charts slow.
+- A composite state declared twice keeps its regions inside it; a use case relationship to an edge id is a warning instead of a failed drawing; a namespace and a class with one id both stay in place.
+- ER `1<TAB>to<TAB>1` is a solid line; label edits on a statement with a trailing `%%` comment set the label and move the comment to its own line.
+- Ditaa text placement, salt text after a nested grid, sankey hub nodes, architecture layout, and block group lookup no longer grow quadratically.
+- Kanban and mindmap `@{ ... }` metadata reads `}` inside quotes; gitGraph auto ids never repeat a written id.
+- Venn diagrams cap unions at 128 and refuse a union that repeats a set.
+- One-line flowchart `@{ ... }` metadata reads an apostrophe inside a plain value as text.
+- Editing a flowchart edge's arrowheads or label no longer glues the stroke onto a following `o` or `x` id; metadata edits keep a multi-line `@{ }` body one entry per line.
+- Frontmatter YAML `# comments` are ignored.
+- Markdown formula scanning and PlantUML legend tables with formulas no longer grow quadratically; fences in list items accept tab-indented lines.
+- The docs pages for diagram kinds with drawing edits list those edits instead of calling the drawing side read-only.
+- State, class, and ER label edits escape `<`, `&`, and (state) `\`, keep a trailing `%%` comment out of the label, and quote ids that are statement keywords.
+- Sequence edits keep participant order when declaring one, drop the matching deactivation when deleting an activating message, and drop every alias when renaming a participant back to its id.
+- Mindmap and kanban renames keep Markdown labels; timeline edits count events as lowering does after a section.
+- Formulas inside Markdown HTML blocks and comments are not drawn.
+- Flow-style frontmatter `config: {...}` is read, and an unreadable value is a warning.
+- `bin/check-versions.sh` requires every published crate to carry the root version.
+- Collapsed subgraphs with long titles draw one dashed rule; formulas keep their clip when the scene grows; selection bounds and hit tests respect clips and brace bodies.
+- PlantUML wire diagrams grow to hold spots and link labels.
+- Text no longer overflows c4, journey, kanban, and event model boxes; railroad rule names, treeview highlights, radar rings with no axes, and out-of-range stroke widths draw correctly.
+- git cherry-picks, pie slices, and wardley pipeline links are drawn in linear time.
+- Text output replaces terminal control characters in labels, keeps combining marks, bounds row padding, and no longer panics on an empty salt tab or wire text left of the page; gantt text uses Unicode under `--charset unicode-math`.
+- Layout bounds the total rank span of long edges with an error, and no longer overflows with tens of thousands of ports or slows down with many clusters or lanes.
+- DOT named subgraphs repeated many times and large node defaults or `\N` labels no longer grow memory quadratically; expanded labels share a byte budget with a warning.
+- Visio packages are checked for XML depth before parsing, budget NURBS points and master text sections, look up master shapes by id, skip out-of-range geometry and text cells with a warning, and count only geometry rows against the per-shape row limit.
+- The browser loader no longer fails when choosing a font grows the module's memory.
+- The language server answers malformed requests with `Invalid Request`, ignores notifications before `initialize`, treats a lone `\r` as a line break, and computes semantic tokens, Markdown highlighting, and completions in linear time.
+- `sirene tetx` is refused as a mistyped `text`; a directory batch reports a Visio page output that collides with another file's output.
+- The editor reads a file changed on disk under unsaved edits once, not on every poll, and no longer re-reads a file with a future modification time.
+- Renaming a label without changes makes no edit; Select All and Tab work on sequence diagrams, mindmaps, timelines, and lists.
+- The editor opens a ZIP file without a `.vsdx` extension as Visio, makes a Visio source pane read-only, and does nothing on Reload of an untitled document.
+- The status clears "changed on disk" when the file returns to the saved text; saving settings keeps a symlinked settings file.
+- The docs build checks mdBook's archive against a pinned SHA-256.
+- Diagnostics escape terminal control and bidi characters from the source.
+- Visio page outputs never overwrite the input file; `ascii` and `text` on a drawing of several pages report that a Visio drawing has no text form.
+- `--scale` must be a finite number above 0 and is checked before reading (exit 2); `--page` with a Markdown file is a usage error.
+- Writing over a read-only output file fails as a shell redirect would; write errors name the missing directory instead of a temporary file.
+- Directory batches name the file in page and render errors.
+- The man page documents every subcommand's options; completions leave out the hidden `man` command.
+- A leading byte order mark no longer counts as a column on line 1; the wasm module reports diagnostic columns in UTF-16 units, as `highlight` and `complete` do.
+- docs.rs documents the `png` feature's API; the library page depends on `sirene-core` 0.11.
+
 ## [0.10.1] - 2026-12-15
 
 ### Added

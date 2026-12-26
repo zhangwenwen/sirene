@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rowan::TextRange;
 
+use super::shown;
 use crate::diagnostic::Diagnostic;
 use crate::flowchart::{
     Arrow, ClassDef, Direction, Edge, Flowchart, Label, Node, Note, NoteSide, Shape, Stroke, Style,
@@ -134,6 +135,7 @@ impl Lowerer {
             label,
             shape,
             sections: Vec::new(),
+            record: None,
             classes: Vec::new(),
             styles: Vec::new(),
             click: None,
@@ -241,9 +243,13 @@ impl Lowerer {
         direction
     }
 
-    /// Starts region `k` of `container`, opened at `range`, and returns its id.
+    /// Starts region `k` of `container`, opened at `range`, and returns its id. A composite
+    /// state declared again adds to the regions it already has.
     fn open_region(&mut self, container: &str, k: usize, range: TextRange) -> String {
         let id = format!("{container}:{k}");
+        if self.subgraph_index.contains_key(&id) {
+            return id;
+        }
         self.push_subgraph(Subgraph {
             id: id.clone(),
             title: Label::default(),
@@ -493,6 +499,7 @@ impl Lowerer {
                 NoteSide::After
             },
             label: note,
+            styles: Vec::new(),
             range: stmt.text_range(),
         });
     }
@@ -530,15 +537,18 @@ impl Lowerer {
     }
 
     fn class(&mut self, stmt: &SyntaxNode) {
-        let (Some(ids), Some(class)) = (child(stmt, ID_LIST), token(stmt, IDENT)) else {
+        let Some(ids) = child(stmt, ID_LIST) else {
             return;
         };
+        let classes: Vec<SyntaxToken> = tokens(stmt).filter(|t| t.kind() == IDENT).collect();
         for t in tokens(&ids).filter(|t| t.kind() == IDENT) {
-            self.styling.push((
-                t.text().to_owned(),
-                Styling::Class(class.text().to_owned()),
-                t.text_range(),
-            ));
+            for class in &classes {
+                self.styling.push((
+                    t.text().to_owned(),
+                    Styling::Class(class.text().to_owned()),
+                    t.text_range(),
+                ));
+            }
         }
     }
 
@@ -605,7 +615,8 @@ impl Lowerer {
                     *range,
                     format!(
                         "transitions between concurrent regions are not supported; ignoring `{} --> {}`",
-                        e.from, e.to
+                        shown(&e.from),
+                        shown(&e.to)
                     ),
                 ));
             } else if nested {
@@ -613,7 +624,8 @@ impl Lowerer {
                     *range,
                     format!(
                         "transitions between a composite state and a state inside it are not supported; ignoring `{} --> {}`",
-                        e.from, e.to
+                        shown(&e.from),
+                        shown(&e.to)
                     ),
                 ));
             }
@@ -626,5 +638,28 @@ impl Lowerer {
         }
         self.chart.subgraphs = self.subgraphs;
         (self.chart, self.diagnostics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn composite_declared_twice_keeps_its_regions() {
+        let src = "stateDiagram-v2\n  state A {\n    a --> b\n    --\n    c --> d\n  }\n  state A {\n    e --> f\n    --\n    g --> h\n  }\n";
+        let lowered = crate::state::parse(src).lower();
+        let chart = lowered.flowchart;
+        let members = |id: &str| -> Vec<&str> {
+            let s = chart
+                .subgraphs
+                .iter()
+                .filter(|s| s.id == id)
+                .collect::<Vec<_>>();
+            assert_eq!(s.len(), 1, "one subgraph `{id}`");
+            s[0].members.iter().map(String::as_str).collect()
+        };
+        assert_eq!(members("A"), ["A:0", "A:1"]);
+        assert_eq!(members("A:0"), ["a", "b", "e", "f"]);
+        assert_eq!(members("A:1"), ["c", "d", "g", "h"]);
+        assert_eq!(chart.subgraphs.len(), 3);
     }
 }

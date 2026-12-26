@@ -369,12 +369,7 @@ use sirene_core::scene::{Element, Owner, Primitive, Pt, Scene, TextMetrics, Text
 impl Graph {
     pub fn preview(&self, metrics: &impl TextMetrics, t: &Theme) -> Scene {
         let width = self.width.unwrap_or(320) as f32;
-        let mut scene = Scene {
-            width,
-            height: 12.,
-            background: t.node_fill,
-            elements: Vec::new(),
-        };
+        let mut scene = Scene::new(width, 12., t.node_fill, Vec::new());
         if self.collapsed {
             return scene;
         }
@@ -407,9 +402,10 @@ impl Graph {
             } else {
                 15.
             };
-            let style = TextStyle {
-                bold: heading || raw.starts_with("**"),
-                italic: false,
+            let style = if heading || raw.starts_with("**") {
+                TextStyle::BOLD
+            } else {
+                TextStyle::default()
             };
             let raw = if heading {
                 raw.trim_start_matches('#').trim()
@@ -425,16 +421,16 @@ impl Graph {
             let mut line = String::new();
             let mut flush = |line: &mut String| {
                 let x = 14. + metrics.styled_width(line, size, style) / 2.;
-                scene.elements.push(Element {
-                    owner: Owner::Diagram,
-                    primitive: Primitive::Text {
-                        text: std::mem::take(line),
-                        center: Pt::new(x, y + size / 2.),
-                        size,
-                        color: if code { t.accent } else { t.text },
-                        style,
-                    },
-                });
+                let mut label = Primitive::text(
+                    std::mem::take(line),
+                    Pt::new(x, y + size / 2.),
+                    size,
+                    if code { t.accent } else { t.text },
+                );
+                if let Primitive::Text { style: face, .. } = &mut label {
+                    *face = style;
+                }
+                scene.elements.push(Element::new(Owner::Diagram, label));
                 y += size + 7.;
                 y
             };
@@ -456,16 +452,15 @@ impl Graph {
             flush(&mut line);
         }
         if y > 4800. {
-            scene.elements.push(Element {
-                owner: Owner::Diagram,
-                primitive: Primitive::Text {
-                    text: "… Open to read more".into(),
-                    center: Pt::new(width / 2., y + 8.),
-                    size: 13.,
-                    color: t.accent,
-                    style: Default::default(),
-                },
-            });
+            scene.elements.push(Element::new(
+                Owner::Diagram,
+                Primitive::text(
+                    "… Open to read more",
+                    Pt::new(width / 2., y + 8.),
+                    13.,
+                    t.accent,
+                ),
+            ));
             y += 22.;
         }
         scene.height = y + 12.;

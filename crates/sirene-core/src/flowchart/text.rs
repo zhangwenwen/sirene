@@ -1,6 +1,10 @@
 //! Text decoding helpers for lowering: labels, styles, metadata, and click arguments.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use super::model::{Label, Style};
+use crate::theme::strip_yaml_comment;
 
 /// Content of a `STRING` or `MD_STRING` token, without its quotes (which may be missing when
 /// the string is unclosed).
@@ -19,7 +23,70 @@ pub(crate) fn unquote(token: &str) -> &str {
 /// italic (making the label markdown), and other HTML tags are dropped.
 pub(crate) fn label(raw: &str, markdown: bool) -> Label {
     let (text, emphasis) = replace_html(raw, !markdown);
-    decode_lines(&text, markdown || emphasis)
+    decode_lines(&drop_icons(&text), markdown || emphasis)
+}
+
+/// Like [`label`] of a label that is not markdown, but icons stay as text: the kinds where
+/// Mermaid does not read them.
+pub(crate) fn label_with_icons(raw: &str) -> Label {
+    let (text, emphasis) = replace_html(raw, true);
+    decode_lines(&text, emphasis)
+}
+
+/// The Font Awesome icons in `s` as Mermaid finds them (`fa:fa-car`, `fab:fa-github`), each with
+/// where it is and the name after `fa-`.
+pub(crate) fn icons(s: &str) -> Vec<(Range<usize>, &str)> {
+    let mut out: Vec<(Range<usize>, &str)> = Vec::new();
+    let mut from = 0;
+    while let Some(i) = s[from..].find(":fa-") {
+        let colon = from + i;
+        from = colon + ":fa-".len();
+        let head = &s[..colon];
+        let start = head
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric())
+            .len();
+        let len = s[from..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+            .unwrap_or(s.len() - from);
+        let prefix = matches!(
+            &s[start..colon],
+            "fa" | "fab" | "fak" | "fal" | "far" | "fas"
+        );
+        if prefix && len > 0 {
+            out.push((start..from + len, &s[from..from + len]));
+        }
+        from += len;
+    }
+    out
+}
+
+/// `text` without its icons, which are not drawn. A line of icons only is dropped, and a label of
+/// icons only is their names.
+pub(crate) fn drop_icons(text: &str) -> Cow<'_, str> {
+    if icons(text).is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let found = icons(line);
+        let mut out = String::new();
+        let mut from = 0;
+        for (r, _) in &found {
+            out.push_str(&line[from..r.start]);
+            // The icon goes with the space after it.
+            let rest = &line[r.end..];
+            from = r.end + (rest.len() - rest.trim_start_matches(' ').len());
+        }
+        out.push_str(&line[from..]);
+        if found.is_empty() || !out.trim().is_empty() {
+            lines.push(out);
+        }
+    }
+    if lines.iter().all(|l| l.trim().is_empty()) {
+        let names = icons(text).into_iter().map(|(_, n)| n.replace('-', " "));
+        return Cow::Owned(names.collect::<Vec<_>>().join(" "));
+    }
+    Cow::Owned(lines.join("\n"))
 }
 
 /// Like [`label`], but `<br>` is the only tag read: the label's text as written.
@@ -245,12 +312,16 @@ pub(crate) fn styles(text: &str) -> (Vec<Style>, Vec<String>) {
     (decls, invalid)
 }
 
-/// Splits `s` at `sep` characters outside quotes. `'` quotes count only when `single` is set.
-fn split_unquoted(s: &str, is_sep: impl Fn(char) -> bool, single: bool) -> Vec<&str> {
+/// Splits `s` at `sep` characters outside quotes. With `yaml` set (a flow mapping), `'` quotes
+/// too, and a quote opens only as the first non-blank character of a key or value (after the
+/// start, a separator, or a `:`), as js-yaml reads it; inside a plain scalar it is literal.
+fn split_unquoted(s: &str, is_sep: impl Fn(char) -> bool, yaml: bool) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut quote = None;
     let mut escaped = false;
     let mut start = 0;
+    // Whether only blanks follow the start, the last separator, or the last `:`.
+    let mut scalar_start = true;
     for (i, c) in s.char_indices() {
         match quote {
             Some(q) => {
@@ -262,11 +333,17 @@ fn split_unquoted(s: &str, is_sep: impl Fn(char) -> bool, single: bool) -> Vec<&
                     quote = None;
                 }
             }
-            None if c == '"' || (single && c == '\'') => quote = Some(c),
+            None if (c == '"' || (yaml && c == '\'')) && (!yaml || scalar_start) => {
+                quote = Some(c);
+                scalar_start = false;
+            }
             None if is_sep(c) => {
                 parts.push(&s[start..i]);
                 start = i + c.len_utf8();
+                scalar_start = true;
             }
+            None if c == ':' => scalar_start = true,
+            None if !c.is_whitespace() => scalar_start = false,
             None => {}
         }
     }
@@ -485,8 +562,8 @@ pub(crate) fn callback_args(s: &str) -> Vec<String> {
 
 /// The top-level `title:` value of a frontmatter block, including its `---` lines (FLOWMO-3).
 pub(crate) fn frontmatter_title(block: &str) -> Option<String> {
-    block.lines().find_map(|line| {
-        let value = line.strip_prefix("title:")?;
+    crate::lines::frontmatter_lines(block).find_map(|line| {
+        let value = strip_yaml_comment(line.strip_prefix("title:")?);
         Some(yaml_scalar(value.trim())).filter(|t| !t.is_empty())
     })
 }
@@ -510,13 +587,15 @@ pub(crate) fn frontmatter_config(block: &str, section: &str) -> Vec<(String, Str
     let mut config_child = None;
     let mut in_section = false;
     let mut section_child = None;
-    for line in block.lines() {
+    for line in crate::lines::frontmatter_lines(block) {
         if line.trim().is_empty() || line.trim() == "---" || line.trim_start().starts_with('#') {
             continue;
         }
+        // A section header without its comment; a value's comment is taken off below.
+        let head = strip_yaml_comment(line);
         let at = indent(line);
         if at == 0 {
-            in_config = line.trim_end() == "config:";
+            in_config = head.trim_end() == "config:";
             config_child = None;
             in_section = false;
             section_child = None;
@@ -527,12 +606,13 @@ pub(crate) fn frontmatter_config(block: &str, section: &str) -> Vec<(String, Str
         }
         let config_child = *config_child.get_or_insert(at);
         if at == config_child {
-            in_section = line.trim() == header;
+            in_section = head.trim() == header;
             section_child = None;
         } else if in_section
             && at > config_child
             && at == *section_child.get_or_insert(at)
             && let Some((k, v)) = line.trim().split_once(':')
+            && let v = strip_yaml_comment(v)
             && !v.trim().is_empty()
         {
             out.push((unquote(k), unquote(v)));
@@ -604,6 +684,27 @@ mod tests {
         assert_eq!(label("<bx>", false).text, "<bx>");
         assert!(label("x", true).markdown);
         assert!(!label("x", false).markdown);
+    }
+
+    #[test]
+    fn leaves_out_icons() {
+        let of = |raw: &str| label(raw, false).text;
+        assert_eq!(of("fa:fa-car Car"), "Car");
+        assert_eq!(of("A fa:fa-camera-retro perhaps?"), "A perhaps?");
+        assert_eq!(of("1051 AAA fab:fa-check"), "1051 AAA");
+        assert_eq!(of("fa:fa-car<br>Car"), "Car");
+        assert_eq!(of("Car<br><br>Go"), "Car\n\nGo");
+        // Nothing else to show: the icon's name.
+        assert_eq!(of("fa:fa-camera-retro"), "camera retro");
+        assert_eq!(of("fa:fa-car fas:fa-user"), "car user");
+        assert_eq!(label("fa:fa-ban **no**", true).text, "**no**");
+        assert_eq!(
+            label_with_icons("fa:fa-car <b>Car</b>").text,
+            "fa:fa-car **Car**"
+        );
+        for text in ["sofa:fa-x", "x:fa-car", "fa:fa-", "fa:car", ":fa-car"] {
+            assert_eq!(of(text), text);
+        }
     }
 
     #[test]
@@ -756,6 +857,45 @@ mod tests {
         assert_eq!(entries, [("a".to_owned(), r#""x\ny\tz\"#.to_owned())]);
         let (entries, _) = metadata(r#"a: "\n\t\q\""#);
         assert_eq!(entries, [("a".to_owned(), "\n\tq\\".to_owned())]);
+    }
+
+    #[test]
+    fn a_quote_inside_a_plain_value_is_text() {
+        let want = [
+            ("label".to_owned(), "Bob's node".to_owned()),
+            ("shape".to_owned(), "circle".to_owned()),
+        ];
+        assert_eq!(metadata("label: Bob's node, shape: circle").0, want);
+        assert_eq!(metadata(r#"label: say "hi, x", shape: circle"#).0.len(), 2);
+        let (entries, _) = metadata("shape: circle, label: Bob's node");
+        assert_eq!(entries[1], want[0]);
+        // A quote that starts a key or value still quotes its commas.
+        let (entries, _) = metadata("label:  'a, b', 'k,1': x");
+        assert_eq!(
+            entries,
+            [
+                ("label".to_owned(), "a, b".to_owned()),
+                ("'k,1'".to_owned(), "x".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn frontmatter_comments_are_dropped() {
+        let block = "---\ntitle: My chart # c\nconfig: # c\n  gantt: # g\n    \
+                     barHeight: 30 # px\n    axisFormat: \"%d #1\" # c\n---";
+        assert_eq!(frontmatter_title(block).as_deref(), Some("My chart"));
+        assert_eq!(
+            frontmatter_config(block, "gantt"),
+            [
+                ("barHeight".to_owned(), "30".to_owned()),
+                ("axisFormat".to_owned(), "%d #1".to_owned())
+            ]
+        );
+        assert_eq!(
+            frontmatter_title("---\ntitle: \"a # b\" # c\n---").as_deref(),
+            Some("a # b")
+        );
     }
 
     #[test]

@@ -14,8 +14,11 @@ Server --> User : token
 A `.puml`, `.plantuml`, `.pu`, or `.iuml` file, a `plantuml` or `puml` block in Markdown, and any
 source given with `--lang plantuml` is PlantUML; so is stdin or another file with an `@start`
 line (text before it is ignored). Directories are scanned for those extensions. Inside
-`@startuml`, the kind is picked from the statements, as PlantUML does. In the editor a PlantUML
-diagram is read-only on the drawing side. Only the first `@start` ... `@end` block in a file is drawn.
+`@startuml`, the kind is picked from the statements, as PlantUML does; a keyword written as a
+message's sender (`File -> Server`, `Node -> B`) is a participant name. In the editor the drawing
+side of a use case, component, or deployment diagram takes adding, renaming, connecting, and
+deleting elements and links; other PlantUML kinds are read-only there. Only the first `@start`
+... `@end` block in a file is drawn.
 
 ## Kinds
 
@@ -46,6 +49,45 @@ diagram is read-only on the drawing side. Only the first `@start` ... `@end` blo
 diagram until a use case or component appears. The [examples](examples.md) include a sequence,
 class, activity, and timing diagram. See
 `spec/plantuml.md` and the `spec/plantuml-*.md` pages for what each kind reads.
+
+## Sequence diagrams
+
+Colors are read on participants (`participant A #gold`), arrows (`A -[#red,bold]> B`), activation
+bars (`A -> B ++ #pink`, `activate A #pink`), notes (`note left #yellow : text`), and frames
+(`alt#gold #aqua text`, `else #pink`). `& C -> D` draws a message in the row of the one before it.
+`autoactivate on` activates the target of each message until `autoactivate off`.
+
+## Gantt charts and mindmaps
+
+`[Task] is colored in Lavender/LightBlue` sets a bar's fill and outline.
+`2026-01-05 to 2026-01-09 are colored in salmon`, `2026-01-05 and 9 days are ...`,
+`then 10 days are ...`, and `saturday are ...` color days behind the bars. Mindmap lines take
+`*`, `#`, `+`, or `-` marks, and `**[#orange] text` fills a node.
+
+```plantuml
+@startgantt
+Project starts 2026-01-05
+[Design] lasts 4 days
+[Design] is colored in Lavender/SlateBlue
+then [Build] lasts 6 days
+2026-01-08 to 2026-01-09 are colored in salmon
+@endgantt
+```
+
+## File trees
+
+`@startfiles` takes paths from the root (`/src/main.rs`), indented names, or the output of `tree`
+pasted as it is. `:::highlight`, `icon(name)`, and `## text` may follow a name.
+
+```plantuml
+@startfiles
+.
+├── src/
+│   ├── main.rs :::highlight ## the entry point
+│   └── lib.rs
+└── Cargo.toml
+@endfiles
+```
 
 ## Salt
 
@@ -91,8 +133,12 @@ ellipse, `{s}` cylinder. `scale=N` follows `@startditaa`.
 `@startcreole` draws its lines as formatted text, read as a `header`'s are: `= heading`
 (through `====`), `**bold**`, `//italic//`, `__underline__`, `--strike--`, `<color:red>`,
 `<size:18>`, `<back:yellow>`, `*` and `#` lists, `----` rules, `|= a | b |` tables, and
-`<latex>`/`<math>` formulas. In the node, edge, and note labels of the other diagrams,
-`**bold**`, `//italic//`, `<b>`, and `<i>` are drawn, and the other styles are dropped.
+`<latex>`/`<math>` formulas.
+
+The text of the other diagrams (labels, messages, class members, notes) reads the same markup.
+Bold, italic, `<color:red>`, headings, lists, and table rows are drawn; underline, strike,
+monospace, size, and background are read and dropped. `<U+2713>` and `<:1f600:>` are characters.
+Icons (`<&key>`), sprites (`<$name>`), named emoji, and `<img:...>` are left out with a warning.
 
 ```plantuml
 @startcreole
@@ -152,18 +198,26 @@ edge-end labels, and titles are not read. It needs the `math` feature. `@startla
 These are evaluated before the diagram is read: `!define NAME value`, `!define NAME(a, b) body`,
 `!definelong` ... `!enddefinelong`, `!undef`, `$variable = value` (also `!$variable = value`,
 `?=`, and `!global`), `!if`, `!ifdef`, `!ifndef`, `!elseif`, `!else`, `!endif`, `!while` ...
-`!endwhile`, `!function` and `!procedure` with `!return`, and the builtins `%strlen`, `%substr`,
-`%upper`, `%lower`, `%string`, `%intval`, `%not`, `%true`, `%false`, `%newline`,
-`%variable_exists`, and `%function_exists`. Expressions have integers, strings, `+ - * /`,
-comparisons, `&&`, `||`, and `!`.
+`!endwhile`, `!function` and `!procedure` with `!return` (also the one-line
+`!function $f($a) !return $a + 1`), and the builtins `%strlen`, `%substr`, `%strpos`, `%upper`,
+`%lower`, `%string`, `%intval`, `%boolval`, `%not`, `%true`, `%false`, `%chr`, `%ord`, `%mod`,
+`%dec2hex`, `%hex2dec`, `%newline` (also `%n` and `%breakline`), `%variable_exists`, and
+`%function_exists`. Expressions have integers, strings, `+ - * /`, comparisons, `&&`, `||`, and
+`!`. Another `%name(...)` is an error in an expression and a warning in text, where it is kept
+as written. A `%name(...)` call in text is evaluated whether or not the document has other
+preprocessor lines. Lines in a `/' ... '/` comment are not evaluated. An `!if` with no `!endif`
+is an error.
 
 `@startdef ID` ... `@enddef` blocks of the same file are included with `!includedef ID` or
 `!include !ID`. A file of only `@startdef` blocks draws nothing.
 
-A problem on an expanded line is reported at the directive or call that produced it. Calls nest
-at most 64 deep, `!while` runs at most 10,000 iterations in total, and the expanded text is at
-most 16 MiB; past a limit expansion stops with an error. A document with preprocessor lines is
-drawn but not edited in the drawing.
+A problem on an expanded line is reported at the directive or call that produced it. Calls,
+defines, includes, and `!while` loops nest at most 64 deep, expressions at most 64 deep,
+`!while` runs at most 10,000 iterations in total, functions are called and defines expanded at
+most 100,000 times each, the expanded text is at most 16 MiB, variables hold at most 64 MiB of
+text, and `+`, comparisons, and builtins copy or compare at most 256 MiB of text in total; past a
+limit expansion stops with an error. A document with preprocessor lines, or with a `%name(...)`
+call that changes its text or is reported, is drawn but not edited in the drawing.
 
 ## Appearance
 
@@ -182,19 +236,20 @@ element. A color is a name, `#RRGGBB`, or a gradient (its first color); an eleme
 `#color` wins. An element's `BorderThickness` (`LineThickness` in `<style>`, 0 to 32) and
 `LineStyle` (`dashed`, `dotted`, `solid`, or `dash-gap` such as `8-3`) set its border width and
 dashes, and its `RoundCorner` (0 to 32) sets the corner radius of rectangles, except in
-sequence diagrams. Every other setting is a warning naming it, and so are
-`!theme` and `<style>` selectors other than element names.
+sequence diagrams. In use case diagrams `skinparam actorStyle awesome` or `hollow` sets the actor
+shape. Every other setting is a warning naming it (`linetype` included: edges keep sirene's
+routing), and so are `!theme` and `<style>` selectors other than element names.
 
 ## Errors
 
 Syntax a kind does not read is an error on its line; a construct that is read but not drawn
-(a participant's stereotype, an unknown attribute, `manual time-axis`) is a warning.
+(an `autonumber` format, an unknown attribute, `manual time-axis`) is a warning.
 `!include`, `!includeurl`, `!includesub`, `!include_many`, `!include_once`, and `!import` are
 errors, since sirene reads no other files, and so are the `%` builtins that read the environment
-(`%getenv`, `%load_json`, ...); other `!` lines (`!theme`, `!pragma`, ...) are warnings and
-skipped. A second `@start` block in a file is a warning. A `#color` before a sequence frame or
-`else` label (`alt#Gold text`) is a warning and left out of the label. In sequence diagrams
-`autoactivate on` activates the target of each message until `autoactivate off`.
+(`%getenv`, `%load_json`, ...); other `!` lines (`!theme`, ...) are warnings and skipped, and
+`!pragma` is skipped. A second `@start` block in a file is a warning. Blocks (packages, containers, `if`,
+`while`, partitions, Salt grids, ...) nest at most 64 deep: a deeper block is left out through its
+closer, with one error, and the rest is drawn.
 
 ## Not drawn
 

@@ -2,18 +2,23 @@
 
 use std::fmt::Write;
 
-use super::{Color, Primitive, Scene, Segment};
+use super::{Color, Primitive, Scene, Segment, TextStyle};
 
 const FONT: &str = "trebuchet ms, verdana, arial, sans-serif";
 
 /// Writes `scene` as a standalone SVG document.
 pub fn write(scene: &Scene) -> String {
-    document(scene, FONT)
+    document(scene, FONT, &|text, _| escape(text))
 }
 
 /// [`write()`] with text in the font `family`, falling back to the default fonts. An empty
 /// family is [`write()`].
 pub fn write_with_font(scene: &Scene, family: &str) -> String {
+    document(scene, &families(family), &|text, _| escape(text))
+}
+
+/// The `font-family` attribute of text in `family`, falling back to the default fonts.
+pub(super) fn families(family: &str) -> String {
     // Quoted, so that a name with spaces or commas stays one family. CSS has no escape that
     // every renderer reads, so quotes and backslashes are dropped, and XML allows no control
     // characters.
@@ -23,21 +28,58 @@ pub fn write_with_font(scene: &Scene, family: &str) -> String {
         .collect();
     let family = family.trim();
     if family.is_empty() {
-        return write(scene);
+        return FONT.to_owned();
     }
-    document(scene, &escape(&format!("'{family}', {FONT}")))
+    escape(&format!("'{family}', {FONT}"))
 }
 
-fn document(scene: &Scene, font: &str) -> String {
+/// The document with text in `font`, a `font-family` attribute; `markup` writes the content of
+/// each text element.
+pub(super) fn document(
+    scene: &Scene,
+    font: &str,
+    markup: &dyn Fn(&str, TextStyle) -> String,
+) -> String {
     let (w, h) = (num(scene.width), num(scene.height));
+    // Text keeps its runs of spaces, as layout measured them.
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" \
-         viewBox=\"0 0 {w} {h}\" font-family=\"{font}\">\n"
+         viewBox=\"0 0 {w} {h}\" font-family=\"{font}\" xml:space=\"preserve\">\n"
     );
-    out.push_str(&format!(
+    let (body, ids) = body(scene, markup);
+    if ids.is_empty() {
+        out.push_str(&body);
+    } else {
+        // Ids are prefixed with a hash of the body, so drawings inlined in one HTML page do not
+        // take each other's clip paths; equal drawings get equal ids.
+        let prefix = format!("sirene-{:08x}-", fnv1a(body.as_bytes()));
+        let mut from = 0;
+        for at in ids {
+            out.push_str(body.get(from..at).unwrap_or_default());
+            out.push_str(&prefix);
+            from = at;
+        }
+        out.push_str(body.get(from..).unwrap_or_default());
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+/// A 32-bit FNV-1a hash: stable across platforms and releases.
+fn fnv1a(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5, |h: u32, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// The SVG elements of `scene`, and the offsets in them where each id starts (clip paths are
+/// `clipN`).
+fn body(scene: &Scene, markup: &dyn Fn(&str, TextStyle) -> String) -> (String, Vec<usize>) {
+    let mut out = format!(
         "<rect width=\"100%\" height=\"100%\"{}/>\n",
         paint("fill", scene.background)
-    ));
+    );
+    let mut ids = Vec::new();
     let mut clips = 0usize;
     for e in &scene.elements {
         match &e.primitive {
@@ -48,9 +90,11 @@ fn document(scene: &Scene, font: &str) -> String {
                 clip,
             } => {
                 if let Some(r) = clip {
+                    out.push_str("<clipPath id=\"");
+                    ids.push(out.len());
                     let _ = writeln!(
                         out,
-                        "<clipPath id=\"clip{clips}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" \
+                        "clip{clips}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" \
                          height=\"{}\"/></clipPath>",
                         num(r.x),
                         num(r.y),
@@ -62,7 +106,9 @@ fn document(scene: &Scene, font: &str) -> String {
                 out.push_str(&path_data(segments));
                 out.push('"');
                 if clip.is_some() {
-                    let _ = write!(out, " clip-path=\"url(#clip{clips})\"");
+                    out.push_str(" clip-path=\"url(#");
+                    ids.push(out.len());
+                    let _ = write!(out, "clip{clips})\"");
                     clips += 1;
                 }
                 match fill {
@@ -103,13 +149,12 @@ fn document(scene: &Scene, font: &str) -> String {
                     num(center.y),
                     num(*size),
                     paint("fill", *color),
-                    escape(text)
+                    markup(text, *style)
                 );
             }
         }
     }
-    out.push_str("</svg>\n");
-    out
+    (out, ids)
 }
 
 /// A color attribute, with an opacity attribute when it is translucent.
@@ -169,7 +214,7 @@ fn num(v: f32) -> String {
     }
 }
 
-fn escape(s: &str) -> String {
+pub(super) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -215,18 +260,56 @@ mod tests {
         }
     }
 
+    /// The id prefix of a drawing with clip paths.
+    fn prefix(svg: &str) -> &str {
+        let start = svg.find("<clipPath id=\"").expect("a clip path") + 14;
+        let end = svg[start..].find("clip").expect("an id") + start;
+        &svg[start..end]
+    }
+
     #[test]
     fn clip_adds_a_clip_path_with_unique_ids() {
         let r = Rect::new(1.0, 2.5, 3.0, 4.0);
         let svg = write(&scene(vec![path(Some(r)), path(None), path(Some(r))]));
+        let p = prefix(&svg);
+        assert!(p.starts_with("sirene-") && p.len() == 16, "{p}");
         assert_eq!(svg.matches("<clipPath").count(), 2);
-        assert!(svg.contains(
-            "<clipPath id=\"clip0\"><rect x=\"1\" y=\"2.5\" width=\"3\" height=\"4\"/></clipPath>"
-        ));
-        assert!(svg.contains("<clipPath id=\"clip1\">"));
-        assert!(svg.contains("clip-path=\"url(#clip0)\""));
-        assert!(svg.contains("clip-path=\"url(#clip1)\""));
+        assert!(svg.contains(&format!(
+            "<clipPath id=\"{p}clip0\"><rect x=\"1\" y=\"2.5\" width=\"3\" height=\"4\"/></clipPath>"
+        )));
+        assert!(svg.contains(&format!("<clipPath id=\"{p}clip1\">")));
+        assert!(svg.contains(&format!("clip-path=\"url(#{p}clip0)\"")));
+        assert!(svg.contains(&format!("clip-path=\"url(#{p}clip1)\"")));
         assert_eq!(svg.matches("clip-path=").count(), 2);
+    }
+
+    /// Drawings inlined in one HTML page share one id namespace: different drawings get
+    /// different ids, equal ones equal ids.
+    #[test]
+    fn clip_ids_differ_between_drawings() {
+        let a = write(&scene(vec![path(Some(Rect::new(1.0, 2.0, 3.0, 4.0)))]));
+        let b = write(&scene(vec![path(Some(Rect::new(1.0, 2.0, 3.0, 5.0)))]));
+        assert_ne!(prefix(&a), prefix(&b));
+        assert_eq!(
+            a,
+            write(&scene(vec![path(Some(Rect::new(1.0, 2.0, 3.0, 4.0)))]))
+        );
+        assert_eq!(fnv1a(b""), 0x811c_9dc5);
+        assert_eq!(fnv1a(b"a"), 0xe40c_292c);
+    }
+
+    /// Runs of spaces are drawn as measured, not collapsed.
+    #[test]
+    fn text_keeps_its_spaces() {
+        let svg = write(&scene(vec![]));
+        assert!(
+            svg.starts_with("<svg ")
+                && svg
+                    .lines()
+                    .next()
+                    .is_some_and(|l| l.ends_with(" xml:space=\"preserve\">")),
+            "{svg}"
+        );
     }
 
     #[test]

@@ -170,6 +170,11 @@ const ER: &[Word] = &[
     ),
     ("class", "Gives entities a class: `class A,B name`"),
     ("style", "Styles one entity: `style A fill:#f9f`"),
+    (
+        "subgraph",
+        "A group of entities up to `end`: `subgraph id [title]`",
+    ),
+    ("end", "Ends a `subgraph`"),
     ACC[0],
     ACC[1],
 ];
@@ -708,6 +713,7 @@ pub(super) fn dot_attribute(name: &str) -> Option<&'static str> {
     Some(match name {
         "label" => "The text drawn: `label=\"text\"`, or an HTML label `label=<...>`",
         "shape" => "A node's shape: `box`, `ellipse`, `circle`, `diamond`, `record`, ...",
+        "sides" => "How many sides a `polygon` node has",
         "style" => {
             "Comma-separated styles: `filled`, `rounded`, `dashed`, `dotted`, `bold`, `invis`"
         }
@@ -782,6 +788,9 @@ pub(super) fn dot_values(name: &str) -> &'static [&'static str] {
             "msquare",
             "mcircle",
             "mdiamond",
+            "house",
+            "invhouse",
+            "polygon",
         ],
         "rankdir" => &["TB", "LR", "BT", "RL"],
         "style" => &[
@@ -853,6 +862,18 @@ pub(super) const PLANTUML_BUILTINS: &[Word] = &[
     ("string", "A value as a string"),
     ("intval", "A string as an integer"),
     ("newline", "A line break"),
+    ("n", "A line break, as `%newline()`"),
+    ("breakline", "A line break, as `%newline()`"),
+    (
+        "strpos",
+        "Where a string holds another, from 0, or -1: `%strpos(\"abc\", \"c\")`",
+    ),
+    ("chr", "The character with a code: `%chr(65)`"),
+    ("ord", "The code of a string's first character"),
+    ("mod", "The remainder of a division: `%mod(7, 4)`"),
+    ("dec2hex", "An integer in hexadecimal"),
+    ("hex2dec", "A hexadecimal string as an integer"),
+    ("boolval", "A value as a boolean"),
     ("not", "The negation of a boolean"),
     ("true", "The boolean true"),
     ("false", "The boolean false"),

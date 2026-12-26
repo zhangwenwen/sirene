@@ -52,7 +52,7 @@ ems a character of text) lies wholly outside the drawing area is skipped.
 | ZoomOut | secondary-- | zoom by 1/1.25 |
 | ActualSize | secondary-0 | 100%, no pan |
 | FitWindow | secondary-9 | zoom so the drawing fits, no pan |
-| Reload | secondary-r | re-read the file, asking first when there are unsaved edits (WYSIWY-5) |
+| Reload | secondary-r | re-read the file, asking first when there are unsaved edits; nothing for Untitled (WYSIWY-5) |
 | New | secondary-n | open a new document (WYSIWY-7) |
 | New Directory | menu | add a directory in the current project |
 | New Workspace | secondary-alt-shift-n | create a new folder with a project.sirene manifest and separate content files |
@@ -131,6 +131,9 @@ by 40px, with shift by 200px, showing more of the drawing on the side the arrow 
 SelectAll selects every node, then every edge. SelectNext and SelectPrevious select the node
 after or before the last selected node in source order, wrapping around (the first or last node
 when no node is selected), and pan to center it when any of it is outside the drawing area.
+On sequence diagrams, mindmaps, timelines, and lists of items the nodes and edges are their own
+items: participants and messages, mindmap nodes, periods and events, list items (WYSIWY-21,
+WYSIWY-26..28).
 While a label is being edited these keys go to its field. Tests:
 `crates/sirene-gui/src/window_tests/navigation.rs`.
 
@@ -141,9 +144,10 @@ directory, or the home directory when that is the filesystem root, as for an app
 Finder; named after the document with `.png` or `.svg`, else `diagram`) and write the drawing
 there in the window's theme: PNG as `sirene png` writes it at fine quality (DISPLA-12), SVG as
 `sirene svg` does. A path that is the document's own file is refused (`cannot export to PATH:
-it is the diagram's own file`) and left as it was. CopyImage puts the drawing on the clipboard as a PNG at normal quality. The
-status bar shows `exported PATH`, `copied the drawing as an image`, or the error (`cannot write
-PATH: REASON`) until the document next changes; a cancelled dialog changes nothing. Tests:
+it is the diagram's own file`) and left as it was. CopyImage puts the drawing on the clipboard as a PNG at normal quality.
+The status bar shows `exported PATH`, `copied the drawing as an image`, or the error (`cannot
+write PATH: REASON`) until the document next changes; a cancelled dialog changes nothing. For a
+PNG with characters no font has, `; no installed font has U+XXXX, ...` follows (up to 8). Tests:
 `crates/sirene-gui/src/window_tests/export.rs`.
 
 ## GUISHE-10 Settings and recent files
@@ -156,7 +160,9 @@ Windows, `$XDG_CONFIG_HOME/sirene` or `~/.config/sirene` elsewhere), as `key = v
 `source_width`, and up to 10 `recent` paths, most recent first. A missing or unreadable file gives
 the defaults; unknown keys and bad values are skipped; a file that cannot be written is skipped.
 A save writes to a unique temporary file beside it and renames it over the file, so a crash never
-leaves it half written and simultaneous saves do not share a temporary file.
+leaves it half written and simultaneous saves do not share a temporary file. A symlinked settings
+file stays a symlink: its target is written, keeping its permissions; a dangling symlink is not
+replaced.
 The Appearance, the fonts, Clear Recent, and showing or hiding the source pane are saved at once; the window
 size and pane width when a window closes and on Quit. Without `run` (as in tests), settings are
 kept in memory only.

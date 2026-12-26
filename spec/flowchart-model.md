@@ -62,8 +62,9 @@ Each delimiter pair maps to a shape:
 | `[\ /]` | `trap-t` |
 
 `@{ shape: name }` accepts every documented mermaid shape by short name or alias (e.g. `rect`,
-`proc`, `process`, `rectangle`). An unknown name, or a name with uppercase letters or `_`, is an
-error and leaves the shape unchanged.
+`proc`, `process`, `rectangle`), and the undocumented `anchor`, `choice`, `doublecircle`, `note`,
+and `state`. An unknown name, or a name with uppercase letters or `_`, is an error that names the
+one it is like and leaves the shape unchanged.
 
 ## FLOWMO-6 Labels
 
@@ -75,7 +76,14 @@ A label is text plus a markdown flag.
 - In a label that is not markdown, a `<b>` or `<strong>` with a closing tag after it is bold and
   `<i>` or `<em>` italic (the label becomes markdown, with `**` and `*` around the text), and
   `<a>`, `<span>`, `<u>`, and the other presentational tags listed in `DROPPED_TAGS` (text.rs) are
-  dropped. Other `<...>` text is kept. `fa:` icons are text. Tests: `reads_html_tags`.
+  dropped. Other `<...>` text is kept. Tests: `reads_html_tags`.
+- Font Awesome icons (`fa:`, `fab:`, `fak:`, `fal:`, `far:`, or `fas:`, then `fa-name`) are dropped
+  with the spaces after them, and a line of icons only with its break. A label of icons only is
+  their names, with spaces for `-`. Each is a warning. This covers the kinds where Mermaid reads
+  icons: flowcharts and the other graphs, class members, ER names and comments, requirement
+  fields, mindmaps, kanban boards, and architecture and use case labels. Elsewhere (C4, sequence,
+  timeline, git) they are text. Tests: `leaves_out_icons`, `icons_are_warnings`,
+  `icons_in_every_kind`.
 - Entity codes are decoded: the HTML 4 names (`#copy;`, `#hearts;`, ...) and `apos`, and decimal
   `#NNN;`, and the same as HTML entities (`&nbsp;`, `&rarr;`, `&#9829;`, `&#x2665;`). Unknown
   codes are kept verbatim. Tests: `decodes_entities`, `has_the_html4_set`.
@@ -92,7 +100,8 @@ A label is text plus a markdown flag.
 ## FLOWMO-7 Metadata
 
 An `@{ ... }` body is a flat YAML mapping of `key: value` entries, read as Mermaid reads it. A
-body on one line is a flow mapping: entries are separated by commas outside quotes. A body over
+body on one line is a flow mapping: entries are separated by commas outside quotes, where a quote
+opens only as the first non-blank character of a key or value (`Bob's node` is plain). A body over
 several lines is a block mapping: each entry starts a line, a comma is text, and lines indented
 more than an entry's continue its value (joined with spaces), or after `|` keep their line
 breaks and after `>` are folded, without the final line break. Values may be plain,

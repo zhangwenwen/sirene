@@ -32,50 +32,78 @@ impl Format {
     /// for PNG.
     #[cfg(test)]
     pub fn render(self, doc: &Document, theme: &Theme, quality: Quality) -> Result<Vec<u8>> {
-        self.render_with_font(doc, theme, quality, None)
+        let (bytes, _) = self.render_with_font(doc, theme, quality, None)?;
+        Ok(bytes)
     }
 
-    /// [`render`](Self::render), with text in the font family `font` when one is given.
+    /// [`render`](Self::render), with text in the font family `font` when one is given, and
+    /// the characters no font has, which a PNG shows as empty boxes.
     pub fn render_with_font(
         self,
         doc: &Document,
         theme: &Theme,
         quality: Quality,
         font: Option<&str>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, Vec<char>)> {
         if let Some(font) = font.map(Font::load).transpose()? {
             let scene = doc.scene(&font, theme)?;
             return match self {
                 Format::Png => {
-                    let scale = png::fit(&scene, quality.scale());
-                    png::write_with_font(&scene, png::Options { scale, quality }, &font)
+                    let options =
+                        png::Options::new(quality).with_scale(png::fit(&scene, quality.scale()));
+                    let missing = png::missing_glyphs(&scene, Some(&font));
+                    Ok((png::write_with_font(&scene, options, &font)?, missing))
                 }
-                Format::Svg => Ok(scene::svg::write_with_font(&scene, font.family()).into_bytes()),
+                Format::Svg => {
+                    let svg = scene::svg::write_with_font(&scene, font.family());
+                    Ok((svg.into_bytes(), Vec::new()))
+                }
             };
         }
         match self {
             Format::Png => {
                 let scene = doc.scene(&FontMetrics, theme)?;
-                let scale = png::fit(&scene, quality.scale());
-                png::write(&scene, png::Options { scale, quality })
+                let options =
+                    png::Options::new(quality).with_scale(png::fit(&scene, quality.scale()));
+                let missing = png::missing_glyphs(&scene, None);
+                Ok((png::write(&scene, options)?, missing))
             }
             Format::Svg => {
                 let scene = doc.scene(&Approx, theme)?;
-                Ok(scene::svg::write(&scene).into_bytes())
+                Ok((scene::svg::write(&scene).into_bytes(), Vec::new()))
             }
         }
     }
 }
 
+/// `done`, and which characters the picture shows as empty boxes.
+fn outcome(done: String, missing: &[char]) -> String {
+    /// How many characters are named before `...`.
+    const NAMED: usize = 8;
+    if missing.is_empty() {
+        return done;
+    }
+    let mut chars: Vec<String> = (missing.iter().take(NAMED))
+        .map(|&c| format!("U+{:04X}", u32::from(c)))
+        .collect();
+    if missing.len() > NAMED {
+        chars.push("...".to_owned());
+    }
+    let chars = chars.join(", ");
+    log::warn!("no installed font has {chars}");
+    format!("{done}; no installed font has {chars}")
+}
+
 /// Writes `doc`'s diagram to `path` in `format`, at fine quality for PNG. A path that is the
 /// document's own file is refused, so an export never replaces the diagram's source.
+/// Gives the characters no font has.
 fn export_file(
     doc: &Document,
     format: Format,
     theme: &Theme,
     font: Option<&str>,
     path: &Path,
-) -> Result<()> {
+) -> Result<Vec<char>> {
     write_export(doc, path, || {
         format.render_with_font(doc, theme, Quality::Fine, font)
     })
@@ -84,8 +112,8 @@ fn export_file(
 fn write_export(
     doc: &Document,
     path: &Path,
-    render: impl FnOnce() -> Result<Vec<u8>>,
-) -> Result<()> {
+    render: impl FnOnce() -> Result<(Vec<u8>, Vec<char>)>,
+) -> Result<Vec<char>> {
     if doc
         .path
         .as_deref()
@@ -96,9 +124,10 @@ fn write_export(
             path.display()
         )));
     }
-    let bytes = render()?;
+    let (bytes, missing) = render()?;
     crate::document::write_atomic(path, &bytes)
-        .map_err(|e| Error::with_source(format!("cannot write {}", path.display()), e))
+        .map_err(|e| Error::with_source(format!("cannot write {}", path.display()), e))?;
+    Ok(missing)
 }
 
 impl Viewer {
@@ -148,7 +177,7 @@ impl Viewer {
         self.finish_export(written, path, cx)
     }
 
-    fn render_part(&self, format: Format, scene: &scene::Scene) -> Result<Vec<u8>> {
+    fn render_part(&self, format: Format, scene: &scene::Scene) -> Result<(Vec<u8>, Vec<char>)> {
         let font = self
             .diagram_font
             .family
@@ -156,21 +185,24 @@ impl Viewer {
             .map(Font::load)
             .transpose()?;
         match format {
-            Format::Svg => Ok(match font {
-                Some(f) => scene::svg::write_with_font(scene, f.family()),
-                None => scene::svg::write(scene),
-            }
-            .into_bytes()),
+            Format::Svg => Ok((
+                match font {
+                    Some(f) => scene::svg::write_with_font(scene, f.family()),
+                    None => scene::svg::write(scene),
+                }
+                .into_bytes(),
+                Vec::new(),
+            )),
             Format::Png => {
                 let quality = Quality::Fine;
-                let options = png::Options {
-                    quality,
-                    scale: png::fit(scene, quality.scale()),
-                };
-                match font {
+                let options =
+                    png::Options::new(quality).with_scale(png::fit(scene, quality.scale()));
+                let missing = png::missing_glyphs(scene, font.as_ref());
+                let bytes = match font {
                     Some(f) => png::write_with_font(scene, options, &f),
                     None => png::write(scene, options),
-                }
+                }?;
+                Ok((bytes, missing))
             }
         }
     }
@@ -190,12 +222,17 @@ impl Viewer {
             .detach();
     }
 
-    fn finish_export(&mut self, written: Result<()>, path: &Path, cx: &mut Context<Self>) -> bool {
+    fn finish_export(
+        &mut self,
+        written: Result<Vec<char>>,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let ok = written.is_ok();
         self.notice = Some(match written {
-            Ok(()) => {
+            Ok(missing) => {
                 log::debug!("exported {}", path.display());
-                format!("exported {}", path.display())
+                outcome(format!("exported {}", path.display()), &missing)
             }
             Err(e) => {
                 log::error!("export failed: {}", e.report());
@@ -306,13 +343,13 @@ impl Viewer {
                 Quality::Normal,
                 self.diagram_font.family.as_deref(),
             ) {
-                Ok(bytes) => {
+                Ok((bytes, missing)) => {
                     log::debug!("copied a {} byte PNG", bytes.len());
                     cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
                         ImageFormat::Png,
                         bytes,
                     )));
-                    "copied the drawing as an image".to_owned()
+                    outcome("copied the drawing as an image".to_owned(), &missing)
                 }
                 Err(e) => {
                     let error = e.context("cannot copy the drawing");

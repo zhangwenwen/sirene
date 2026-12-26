@@ -70,7 +70,8 @@ fn lang(named: Option<Lang>) -> Option<Lang> {
     FORCED_LANG.get().copied().flatten().or(named)
 }
 
-/// The page of a multi-page drawing to write, from 1, set once at startup (VISIO-11).
+/// The page of a multi-page drawing to write, from 1, set once at startup by `svg` and `png`
+/// (VISIO-11). Unset for `ascii` and `text`, which print a drawing whole, never by page.
 static PAGE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
 
 /// What a diagram input held: UTF-8 text, or the bytes of a binary package such as `.vsdx`.
@@ -179,7 +180,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = QualityArg::Fine)]
         quality: QualityArg,
         /// Pixels per diagram unit, instead of the quality's own.
-        #[arg(long)]
+        #[arg(long, value_parser = scale)]
         scale: Option<f32>,
         /// Where to write the PNG (`-` is stdout); defaults to FILE with a .png extension, or
         /// stdout for stdin. For a directory, the directory to write into.
@@ -191,7 +192,7 @@ enum Command {
         page: Option<usize>,
     },
     /// Serve the Language Server Protocol over stdin and stdout, for completion, hover, go to
-    /// definition, references, symbols, highlighting, and diagnostics in other editors.
+    /// definition, references, rename, symbols, highlighting, and diagnostics in other editors.
     Lsp,
     /// Print a shell completion script, e.g. `sirene completions zsh > ~/.zfunc/_sirene`.
     Completions {
@@ -232,6 +233,14 @@ fn font_size(s: &str) -> std::result::Result<f32, String> {
         .ok()
         .filter(|n| (4.0..=200.0).contains(n))
         .ok_or_else(|| "expected a size from 4 to 200".to_owned())
+}
+
+/// `--scale`: a finite number above 0, refused before any input is read.
+fn scale(s: &str) -> std::result::Result<f32, String> {
+    s.parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .ok_or_else(|| "expected a positive number".to_owned())
 }
 
 impl TextFont {
@@ -369,6 +378,7 @@ fn misspelled_command(files: &[PathBuf]) -> Option<(String, &'static str)> {
     // One edit from a short command (so `pdf` is not `png`), two from a longer one.
     [
         "ascii",
+        "text",
         "svg",
         "png",
         "check",
@@ -378,34 +388,8 @@ fn misspelled_command(files: &[PathBuf]) -> Option<(String, &'static str)> {
         "help",
     ]
     .into_iter()
-    .find(|cmd| edits(name, cmd) <= if cmd.len() < 5 { 1 } else { 2 })
+    .find(|cmd| sirene_core::words::edits(name, cmd) <= if cmd.len() < 5 { 1 } else { 2 })
     .map(|cmd| (name.to_owned(), cmd))
-}
-
-/// The edits between `a` and `b`: insertions, deletions, substitutions, and swaps of two
-/// neighbors (optimal string alignment distance).
-fn edits(a: &str, b: &str) -> usize {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in d[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (d[i - 1][j] + 1)
-                .min(d[i][j - 1] + 1)
-                .min(d[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                best = best.min(d[i - 2][j - 2] + 1);
-            }
-            d[i][j] = best;
-        }
-    }
-    d[a.len()][b.len()]
 }
 
 /// `ascii` and `text`: print a diagram as text, drawn with `default` unless `--charset` says
@@ -433,7 +417,7 @@ fn print_text(args: TextArgs, default: CharsetArg) -> ExitCode {
     if let Some(md) = md {
         if watch && md.as_os_str() == "-" {
             diagnostic!("error: --watch needs a FILE or directory, not stdin");
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
         return markdown_blocks(md, watch, || markdown::print_ascii(md, charset, width));
     }
@@ -443,7 +427,7 @@ fn print_text(args: TextArgs, default: CharsetArg) -> ExitCode {
         .filter(|f| f.as_os_str() != "-")
         .map_or_else(|| "<stdin>".to_owned(), |f| f.display().to_string());
     let code = convert(file, None, None, watch, |l| {
-        let drawing = l.ascii(&Options { charset })?;
+        let drawing = l.ascii(&Options::new(charset))?;
         if too_wide(&name, &drawing, width) {
             wide.set(true);
         }
@@ -457,9 +441,7 @@ fn print_text(args: TextArgs, default: CharsetArg) -> ExitCode {
 
 /// `completions`: prints the completion script for `shell` (CLI-19).
 fn completions(shell: clap_complete::Shell) -> ExitCode {
-    use clap::CommandFactory;
-    let mut script = Vec::new();
-    clap_complete::generate(shell, &mut Cli::command(), "sirene", &mut script);
+    let script = completion_script(shell);
     match write_output(None, &script, false) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -469,14 +451,79 @@ fn completions(shell: clap_complete::Shell) -> ExitCode {
     }
 }
 
+/// The completion script for `shell`.
+fn completion_script(shell: clap_complete::Shell) -> Vec<u8> {
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut visible_command(), "sirene", &mut script);
+    script
+}
+
+/// The command line without its hidden subcommands, which clap_complete's zsh and fish scripts
+/// would otherwise offer.
+fn visible_command() -> clap::Command {
+    use clap::CommandFactory;
+    let full = Cli::command();
+    let mut cmd = clap::Command::new("sirene").version(env!("CARGO_PKG_VERSION"));
+    if let Some(about) = full.get_about() {
+        cmd = cmd.about(about.clone());
+    }
+    if let Some(about) = full.get_long_about() {
+        cmd = cmd.long_about(about.clone());
+    }
+    cmd.args(full.get_arguments().cloned())
+        .subcommands(full.get_subcommands().filter(|s| !s.is_hide_set()).cloned())
+}
+
+/// `sirene(1)` in roff: the top-level page, with each visible subcommand's synopsis,
+/// description, and options in its SUBCOMMANDS section, so the one page shipped documents them
+/// all.
+fn man_page() -> std::io::Result<Vec<u8>> {
+    use clap::CommandFactory;
+    let top = clap_mangen::Man::new(Cli::command());
+    let mut page = Vec::new();
+    top.render_title(&mut page)?;
+    top.render_name_section(&mut page)?;
+    top.render_synopsis_section(&mut page)?;
+    top.render_description_section(&mut page)?;
+    top.render_options_section(&mut page)?;
+    page.extend_from_slice(b".SH SUBCOMMANDS\n");
+    for sub in Cli::command()
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set())
+    {
+        let name = format!("sirene {}", sub.get_name());
+        let man = clap_mangen::Man::new(
+            sub.clone()
+                .bin_name(name.clone())
+                .disable_help_flag(true)
+                .disable_version_flag(true),
+        );
+        let mut section = Vec::new();
+        man.render_synopsis_section(&mut section)?;
+        section.extend_from_slice(b".PP\n");
+        man.render_description_section(&mut section)?;
+        man.render_options_section(&mut section)?;
+        page.extend_from_slice(format!(".SS \"{name}\"\n").as_bytes());
+        // Drop the subcommand's own `.SH` headings, so its parts sit under the `.SS`, and the
+        // quote-string preamble each render repeats, which the page has already defined.
+        for line in section.split_inclusive(|&b| b == b'\n') {
+            if ![&b".SH "[..], b".ie \\n(.g .ds Aq", b".el .ds Aq"]
+                .iter()
+                .any(|p| line.starts_with(p))
+            {
+                page.extend_from_slice(line);
+            }
+        }
+    }
+    top.render_version_section(&mut page)?;
+    Ok(page)
+}
+
 /// `man`: prints the man page, `sirene(1)` in roff (CLI-20).
 fn man() -> ExitCode {
-    use clap::CommandFactory;
-    let mut page = Vec::new();
-    let written = clap_mangen::Man::new(Cli::command())
-        .render(&mut page)
+    let written = man_page()
         .map_err(|e| Error::with_source("cannot render the man page", e))
-        .and_then(|()| write_output(None, &page, false));
+        .and_then(|page| write_output(None, &page, false));
     match written {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -542,6 +589,10 @@ fn run(cli: Cli) -> ExitCode {
             output,
             page,
         }) => {
+            if let Err(e) = page_markdown(&file, page).and_then(|()| link_markdown(&file, link)) {
+                diagnostic!("error: {}", e.report());
+                return ExitCode::from(2);
+            }
             let _ = PAGE.set(page);
             let (theme, font) = match text.load(theme.theme()) {
                 Ok(loaded) => loaded,
@@ -582,6 +633,10 @@ fn run(cli: Cli) -> ExitCode {
             output,
             page,
         }) => {
+            if let Err(e) = page_markdown(&file, page).and_then(|()| link_markdown(&file, link)) {
+                diagnostic!("error: {}", e.report());
+                return ExitCode::from(2);
+            }
             let _ = PAGE.set(page);
             let (theme, font) = match text.load(theme.theme()) {
                 Ok(loaded) => loaded,
@@ -591,9 +646,18 @@ fn run(cli: Cli) -> ExitCode {
                 }
             };
             let quality = quality.quality();
-            let render = |l: &Lowered| match &font {
-                Some(font) => l.png_with_font(&theme, quality, scale, font),
-                None => l.png(&theme, quality, scale),
+            let render = |l: &Lowered| {
+                let scene = match &font {
+                    Some(font) => l.scene(font, &theme)?,
+                    None => l.scene(&png::FontMetrics, &theme)?,
+                };
+                warn_missing(&png::missing_glyphs(&scene, font.as_ref()));
+                let scale = scale.unwrap_or_else(|| png::fit(&scene, quality.scale()));
+                let options = png::Options::new(quality).with_scale(scale);
+                match &font {
+                    Some(font) => png::write_with_font(&scene, options, font),
+                    None => png::write(&scene, options),
+                }
             };
             let to_stdout = output.as_deref() == Some(Path::new("-"));
             let output = match stdout_dash(&file, output) {
@@ -655,6 +719,51 @@ fn stdout_dash(file: &Option<PathBuf>, output: Option<PathBuf>) -> Result<Option
         ));
     }
     Ok(None)
+}
+
+/// How many characters without a font a warning names before it stops with `...`.
+const MAX_NAMED: usize = 16;
+
+/// Warns about the characters a PNG shows as empty boxes.
+fn warn_missing(chars: &[char]) {
+    if chars.is_empty() {
+        return;
+    }
+    let mut named: Vec<String> = (chars.iter().take(MAX_NAMED))
+        .map(|c| format!("'{c}' (U+{:04X})", u32::from(*c)))
+        .collect();
+    if chars.len() > MAX_NAMED {
+        named.push("...".to_owned());
+    }
+    diagnostic!(
+        "warning: no installed font has {}; install one, or name a font file with --font",
+        named.join(", ")
+    );
+}
+
+/// An error for `--page` with a Markdown `file`, whose blocks each have one page.
+fn page_markdown(file: &Option<PathBuf>, page: Option<usize>) -> Result<()> {
+    match (page, markdown_file(file)) {
+        (Some(_), Some(md)) => Err(Error::new(format!(
+            "--page picks a page of a Visio drawing; {} is a Markdown file",
+            md.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// An error for `--link` with a `file` that is not Markdown, which has nowhere to put a link.
+fn link_markdown(file: &Option<PathBuf>, link: bool) -> Result<()> {
+    if !link || markdown_file(file).is_some() {
+        return Ok(());
+    }
+    let name = file
+        .as_deref()
+        .filter(|f| f.as_os_str() != "-")
+        .map_or_else(|| "<stdin>".to_owned(), |f| f.display().to_string());
+    Err(Error::new(format!(
+        "--link adds links to a Markdown file; {name} is not one"
+    )))
 }
 
 /// `file` when it names a Markdown file (a directory named like one is a directory).
@@ -817,9 +926,11 @@ fn metadata(path: &Path) -> std::io::Result<Option<std::fs::Metadata>> {
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over `path`, so a failed
-/// write leaves the old file whole. The file keeps its permissions. A symlink at `path` is
-/// replaced, not written through, unless `follow`, when its target is written instead. Anything
-/// other than a regular file, such as `/dev/stdout`, is written in place.
+/// write leaves the old file whole. The file keeps its permissions, and one that cannot be
+/// opened for writing (read-only) is refused as a shell redirect would refuse it. A symlink at
+/// `path` is replaced, not written through, unless `follow`, when its target is written instead.
+/// Anything other than a regular file, such as `/dev/stdout`, is written in place. Errors never
+/// name the temporary file.
 pub(crate) fn write_file(path: &Path, bytes: &[u8], follow: bool) -> std::io::Result<()> {
     let link = metadata(path)?;
     let path = match &link {
@@ -833,10 +944,29 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8], follow: bool) -> std::io::Re
     {
         return std::fs::write(&path, bytes);
     }
+    if meta.as_ref().is_some_and(|m| m.is_file()) {
+        // Renaming needs only the directory to be writable; the file's own mode decides.
+        std::fs::OpenOptions::new().write(true).open(&path)?;
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    match std::fs::metadata(parent) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("the directory {} does not exist", parent.display()),
+            ));
+        }
+        Ok(m) if !m.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!("{} is not a directory", parent.display()),
+            ));
+        }
+        _ => {}
+    }
     let mut builder = tempfile::Builder::new();
     builder.prefix(".sirene-");
     #[cfg(unix)]
@@ -845,13 +975,25 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8], follow: bool) -> std::io::Re
         // Match ordinary output-file creation, including the caller's umask.
         builder.permissions(std::fs::Permissions::from_mode(0o666));
     }
-    let mut tmp = builder.tempfile_in(parent)?;
+    let tmp = builder.tempfile_in(parent).map_err(unstaged)?;
+    let file = tmp.as_file();
     if let Some(m) = meta.as_ref().filter(|m| m.is_file()) {
-        tmp.as_file().set_permissions(m.permissions())?;
+        file.set_permissions(m.permissions())?;
     }
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&path).map(|_| ()).map_err(|e| e.error)
+    (&*file).write_all(bytes)?;
+    file.sync_all()?;
+    tmp.persist(&path)
+        .map(|_| ())
+        .map_err(|e| unstaged(e.error))
+}
+
+/// `e` without the ` at path "..."` tempfile appends, which names the random staging file.
+fn unstaged(e: std::io::Error) -> std::io::Error {
+    let text = e.to_string();
+    match text.rsplit_once(" at path ") {
+        Some((reason, _)) => std::io::Error::new(e.kind(), reason.to_owned()),
+        None => e,
+    }
 }
 
 /// How often `--watch` looks for changes.
@@ -889,7 +1031,7 @@ fn convert(
                 "error: {} is a directory; ascii and text read one file",
                 d.display()
             );
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
         if let Err(e) = std::fs::read_dir(d) {
             diagnostic!("error: cannot read {}: {e}", d.display());
@@ -931,8 +1073,16 @@ fn convert(
         }
         log::info!("rendering {} file(s)", jobs.len());
         let mut ok = skipped.is_empty();
+        let claims = Claims::new(&jobs);
+        let claims = make_dirs.then_some(&claims);
         for (input, output) in &jobs {
-            let done = render_one(input.as_deref(), output.as_deref(), make_dirs, &render);
+            let done = render_one(
+                input.as_deref(),
+                output.as_deref(),
+                make_dirs,
+                claims,
+                &render,
+            );
             ok &= done.written && done.clean;
         }
         return if ok {
@@ -944,7 +1094,7 @@ fn convert(
 
     let Some(watched) = &file else {
         diagnostic!("error: --watch needs a FILE or directory, not stdin");
-        return ExitCode::FAILURE;
+        return ExitCode::from(2);
     };
     diagnostic!("watching {} (Ctrl-C to stop)", watched.display());
     let mut seen = Seen::new();
@@ -998,6 +1148,8 @@ fn watch_pass_at(
     let inputs: std::collections::HashSet<_> =
         jobs.iter().filter_map(|(i, _)| i.as_ref()).collect();
     seen.retain(|p, _| inputs.contains(p));
+    let claims = Claims::new(jobs);
+    let claims = make_dirs.then_some(&claims);
     let mut lines = Vec::new();
     for (input, output) in jobs {
         let Some(input) = input.as_ref() else {
@@ -1013,7 +1165,7 @@ fn watch_pass_at(
             continue;
         }
         log::debug!("{} changed", input.display());
-        let done = render_one(Some(input), output.as_deref(), make_dirs, render);
+        let done = render_one(Some(input), output.as_deref(), make_dirs, claims, render);
         if done.written || missing {
             seen.insert(
                 input.clone(),
@@ -1298,6 +1450,62 @@ fn safe_batch_by(found: Vec<(PathBuf, PathBuf)>, fold: bool) -> (Vec<Job>, Vec<S
     (jobs, skipped)
 }
 
+/// The outputs of a directory batch by resolved path, and the input that writes each, so a Visio
+/// drawing's `STEM-N.EXT` pages, known only once it is read, are checked against them (CLI-9).
+/// Built on the first check.
+struct Claims<'a> {
+    jobs: &'a [Job],
+    fold: bool,
+    by: std::cell::RefCell<Option<HashMap<PathBuf, PathBuf>>>,
+}
+
+impl<'a> Claims<'a> {
+    fn new(jobs: &'a [Job]) -> Self {
+        Claims {
+            jobs,
+            fold: cfg!(any(target_os = "macos", target_os = "windows")),
+            by: std::cell::RefCell::new(None),
+        }
+    }
+
+    fn key(&self, path: &Path) -> Option<PathBuf> {
+        let key = output_key(path).ok()?;
+        Some(if self.fold {
+            PathBuf::from(key.to_string_lossy().to_lowercase())
+        } else {
+            key
+        })
+    }
+
+    /// Claims `pages` for `input`, or, writing none, the error for the first another input
+    /// already writes.
+    fn claim(&self, input: &Path, pages: &[&Path]) -> std::result::Result<(), String> {
+        let mut by = self.by.borrow_mut();
+        let by = by.get_or_insert_with(|| {
+            (self.jobs.iter())
+                .filter_map(|(i, o)| Some((self.key(o.as_deref()?)?, i.clone()?)))
+                .collect()
+        });
+        let keys: Vec<(&Path, Option<PathBuf>)> = pages.iter().map(|&p| (p, self.key(p))).collect();
+        for (page, key) in &keys {
+            if let Some(first) = key.as_ref().and_then(|k| by.get(k))
+                && first != input
+            {
+                return Err(format!(
+                    "error: skipping {}; {} also writes {}",
+                    input.display(),
+                    first.display(),
+                    page.display()
+                ));
+            }
+        }
+        for key in keys.into_iter().filter_map(|(_, key)| key) {
+            by.insert(key, input.to_path_buf());
+        }
+        Ok(())
+    }
+}
+
 /// How a render went.
 struct Done {
     /// The output was written.
@@ -1380,11 +1588,13 @@ fn pages(
 }
 
 /// Reports diagnostics on stderr and writes `render`'s output to `output` (stdout when `None`),
-/// creating its directory first when `make_dirs` is set.
+/// creating its directory first when `make_dirs` is set. In a directory batch, `claims` holds the
+/// batch's outputs: a drawing whose pages another input writes is skipped.
 fn render_one(
     file: Option<&Path>,
     output: Option<&Path>,
     make_dirs: bool,
+    claims: Option<&Claims>,
     render: &impl Fn(&Lowered) -> Result<Vec<u8>>,
 ) -> Done {
     let failed = Done {
@@ -1404,18 +1614,60 @@ fn render_one(
     log::debug!("parsed and lowered in {:.1?}", start.elapsed());
     let errors = markdown::report_source(&name, &src, &lowered);
     let start = Instant::now();
-    let chosen = PAGE.get().copied().flatten();
-    let written = pages(lowered, output, chosen).and_then(|targets| {
-        for (page, target) in &targets {
-            let bytes = render(page)?;
-            log::debug!("rendered {} bytes in {:.1?}", bytes.len(), start.elapsed());
-            write_output(target.as_deref(), &bytes, make_dirs)?;
+    // In a directory batch, render failures name the input they belong to (CLI-9).
+    let named = |e: Error| {
+        if make_dirs {
+            e.context(format!("cannot render {name}"))
+        } else {
+            e
         }
-        Ok(())
-    });
-    if let Err(message) = written {
-        diagnostic!("error: {}", message.report());
+    };
+    let targets = match PAGE.get() {
+        // `ascii` and `text` print the whole drawing; the renderer refuses one it cannot print.
+        None => Ok(vec![(lowered, output.map(Path::to_path_buf))]),
+        Some(chosen) => pages(lowered, output, *chosen),
+    };
+    let targets = match targets {
+        Ok(targets) => targets,
+        Err(message) => {
+            diagnostic!("error: {}", named(message).report());
+            return failed;
+        }
+    };
+    // Page outputs are known only now; the job's own output was checked with the batch.
+    let paged: Vec<&Path> = (targets.iter())
+        .filter_map(|(_, t)| t.as_deref())
+        .filter(|&t| Some(t) != output)
+        .collect();
+    // A page path (`STEM-N.EXT` beside the output) may be the input itself. A page that is a
+    // symlink is replaced, not followed, so its own path is what counts.
+    if let Some(src) = file.filter(|f| f.as_os_str() != "-")
+        && let Ok(input) = std::fs::canonicalize(src)
+        && paged
+            .iter()
+            .any(|p| output_key(p).is_ok_and(|key| key == input))
+    {
+        diagnostic!(
+            "error: refusing to overwrite the input {}; use --output",
+            src.display()
+        );
         return failed;
+    }
+    if let (Some(claims), Some(file), false) = (claims, file, paged.is_empty())
+        && let Err(line) = claims.claim(file, &paged)
+    {
+        diagnostic!("{line}");
+        return failed;
+    }
+    for (page, target) in &targets {
+        let written = render(page).map_err(named).and_then(|bytes| {
+            log::debug!("rendered {} bytes in {:.1?}", bytes.len(), start.elapsed());
+            write_output(target.as_deref(), &bytes, make_dirs)
+        });
+        if let Err(message) = written {
+            diagnostic!("error: {}", message.report());
+            return failed;
+        }
     }
     Done {
         written: true,
@@ -1489,6 +1741,119 @@ mod tests {
         assert_eq!(parse(&["ascii", "--verbose", "--verbose"]).verbose, 2);
     }
 
+    /// `--scale` takes only a finite number above 0, so a bad one is a usage error (CLI-6).
+    #[test]
+    fn scale_is_checked_when_parsed() {
+        for bad in ["0", "-1", "NaN", "inf", "-inf", "x"] {
+            let arg = format!("--scale={bad}");
+            let err = Cli::try_parse_from(["sirene", "png", &arg]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "{bad}");
+            assert_eq!(err.exit_code(), 2, "{bad}");
+        }
+        assert!(matches!(
+            parse(&["png", "--scale", "1.5"]).command,
+            Some(Command::Png { scale: Some(s), .. }) if s == 1.5
+        ));
+    }
+
+    /// `--page` with a Markdown file is refused rather than ignored.
+    #[test]
+    fn page_is_refused_for_markdown() {
+        let md = Some(PathBuf::from("doc.md"));
+        assert_eq!(
+            page_markdown(&md, Some(5)).unwrap_err().report(),
+            "--page picks a page of a Visio drawing; doc.md is a Markdown file"
+        );
+        assert!(page_markdown(&md, None).is_ok());
+        assert!(page_markdown(&Some(PathBuf::from("a.vsdx")), Some(2)).is_ok());
+    }
+
+    /// CLI-19: no shell offers the hidden `man` command.
+    #[test]
+    fn completions_leave_out_hidden_commands() {
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+            clap_complete::Shell::PowerShell,
+            clap_complete::Shell::Elvish,
+        ] {
+            let script = String::from_utf8(completion_script(shell)).unwrap();
+            assert!(script.contains("check"), "{shell}");
+            assert!(script.contains("theme"), "{shell}");
+            assert!(!script.contains("man page"), "{shell}");
+            assert!(!script.contains("'man:"), "{shell}");
+            assert!(!script.contains("-a \"man\""), "{shell}");
+            assert!(!script.contains("sirene__man"), "{shell}");
+        }
+    }
+
+    /// CLI-20: the one shipped page documents every visible subcommand's options and refers to
+    /// no other page.
+    #[test]
+    fn man_page_documents_subcommand_options() {
+        let page = String::from_utf8(man_page().unwrap()).unwrap();
+        assert!(page.contains(".TH sirene 1"), "{page}");
+        for heading in [
+            "sirene check",
+            "sirene ascii",
+            "sirene text",
+            "sirene svg",
+            "sirene png",
+            "sirene lsp",
+            "sirene completions",
+            "sirene update",
+        ] {
+            assert!(page.contains(&format!(".SS \"{heading}\"\n")), "{heading}");
+        }
+        assert!(!page.contains(".SS \"sirene man\""));
+        for option in [
+            "output", "theme", "scale", "quality", "page", "charset", "width", "json", "markdown",
+            "link", "watch", "font", "check", "yes",
+        ] {
+            assert!(page.contains(&format!("\\-\\-{option}")), "{option}");
+        }
+        assert!(!page.contains("sirene\\-check(1)") && !page.contains("sirene-check(1)"));
+        // NAME, SYNOPSIS, DESCRIPTION, OPTIONS, SUBCOMMANDS, VERSION.
+        assert_eq!(page.matches("\n.SH ").count(), 6, "{page}");
+    }
+
+    /// CLI-5: a read-only output is refused, not renamed over, and a missing directory is
+    /// named; no error names the temporary file.
+    #[cfg(unix)]
+    #[test]
+    fn writes_refuse_read_only_files_and_name_missing_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("ro.svg");
+        std::fs::write(&out, "old").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root may write anything; the check only holds where a redirect would fail.
+        if std::fs::OpenOptions::new().write(true).open(&out).is_err() {
+            let err = write_file(&out, b"new", false).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "old");
+        }
+        let missing = tmp.path().join("missing/dir/a.svg");
+        let err = write_file(&missing, b"new", false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the directory {} does not exist",
+                tmp.path().join("missing/dir").display()
+            )
+        );
+        let staged = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Permission denied (os error 13) at path \"/x/.sirene-He8an6\"",
+        );
+        let err = unstaged(staged);
+        assert_eq!(err.to_string(), "Permission denied (os error 13)");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
     /// ERRORH-4: a readable sibling does not erase descendant or directory-entry failures.
     #[test]
     fn scan_retains_directory_and_entry_errors() {
@@ -1554,10 +1919,12 @@ mod tests {
         assert_eq!(check(&["hlep"]), Some(("hlep".into(), "help")));
         assert_eq!(check(&["acsii"]), Some(("acsii".into(), "ascii")));
         assert_eq!(check(&["chekc"]), Some(("chekc".into(), "check")));
+        assert_eq!(check(&["tetx"]), Some(("tetx".into(), "text")));
+        assert_eq!(check(&["test"]), Some(("test".into(), "text")));
         // Short names two edits from a command are new files.
         for ok in [
             &["pdf"][..],
-            &["test"],
+            &["tests"],
             &["pu"],
             &["gv"],
             &["hello"],
@@ -1770,6 +2137,36 @@ mod tests {
         let (jobs, skipped) = safe_batch_by(found(), false);
         assert_eq!(jobs.len(), 2);
         assert!(skipped.is_empty());
+    }
+
+    /// A drawing's pages are checked against the batch's outputs and each other's pages, and an
+    /// input may claim its own outputs again (CLI-9).
+    #[test]
+    fn page_outputs_are_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name| dir.path().join(name);
+        let jobs = [
+            (Some(p("x-1.mmd")), Some(p("x-1.svg"))),
+            (Some(p("x.vsdx")), Some(p("x.svg"))),
+            (Some(p("y.vsdx")), Some(p("y.svg"))),
+        ];
+        let claims = Claims::new(&jobs);
+        let (x1, x2, x3) = (p("x-1.svg"), p("x-2.svg"), p("x-3.svg"));
+        let err = claims.claim(&p("x.vsdx"), &[&x2, &x1]).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "error: skipping {}; {} also writes {}",
+                p("x.vsdx").display(),
+                p("x-1.mmd").display(),
+                x1.display()
+            )
+        );
+        // Nothing was claimed by the skipped drawing.
+        assert!(claims.claim(&p("y.vsdx"), &[&x2]).is_ok());
+        assert!(claims.claim(&p("y.vsdx"), &[&x2]).is_ok());
+        assert!(claims.claim(&p("x.vsdx"), &[&x3, &x2]).is_err());
+        assert!(claims.claim(&p("x.vsdx"), &[&x3]).is_ok());
     }
 
     #[test]

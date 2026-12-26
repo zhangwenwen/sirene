@@ -231,6 +231,7 @@ impl Viewer {
                                 fade(&mut s.color)
                             }
                         }
+                        _ => {}
                     }
                 }
                 tint(scene, |o| path.contains(&o).then_some(Color::rgb(0x159def)));

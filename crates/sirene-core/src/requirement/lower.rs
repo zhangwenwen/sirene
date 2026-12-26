@@ -155,6 +155,7 @@ impl Lowerer {
                     label: Label::plain(id),
                     shape: Shape::Rect,
                     sections: Vec::new(),
+                    record: None,
                     classes: Vec::new(),
                     styles: Vec::new(),
                     click: None,
@@ -210,7 +211,11 @@ impl Lowerer {
         }
         self.check(&name, &Label::plain(&id));
         let i = self.node(&id, stmt.text_range());
-        self.chart.nodes[i].label = Label::plain(format!("«{}»\n{id}", stereotype(&kind)));
+        self.chart.nodes[i].label = Label::plain(format!(
+            "«{}»\n{}",
+            stereotype(&kind),
+            text::drop_icons(&id)
+        ));
         self.shorthand(stmt, &id);
         for f in stmt.children().filter(|n| n.kind() == FIELD) {
             let (Some(key), Some(v)) = (
@@ -222,6 +227,7 @@ impl Lowerer {
             match field(element, key.text(), &value(&v)) {
                 Ok((at, label, text)) => {
                     self.check(&v, &Label::plain(&text));
+                    let text = text::drop_icons(&text).into_owned();
                     self.fields[i][at] = Some((label, text));
                 }
                 Err(message) => self.warning(f.text_range(), message),
@@ -317,15 +323,18 @@ impl Lowerer {
             }
             return;
         }
-        let (Some(ids), Some(class)) = (child(stmt, ID_LIST), token(stmt, IDENT)) else {
+        let Some(ids) = child(stmt, ID_LIST) else {
             return;
         };
+        let classes: Vec<SyntaxToken> = tokens(stmt).filter(|t| t.kind() == IDENT).collect();
         for t in tokens(&ids).filter(|t| t.kind() == IDENT) {
-            self.styling.push((
-                t.text().to_owned(),
-                Styling::Class(class.text().to_owned()),
-                t.text_range(),
-            ));
+            for class in &classes {
+                self.styling.push((
+                    t.text().to_owned(),
+                    Styling::Class(class.text().to_owned()),
+                    t.text_range(),
+                ));
+            }
         }
     }
 

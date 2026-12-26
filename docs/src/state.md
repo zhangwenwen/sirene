@@ -10,8 +10,9 @@ stateDiagram-v2
   Moving --> [*]
 ```
 
-In the editor a state diagram is read-only on the drawing side: select, zoom, export, and copy
-work, and the source pane edits as usual. Drawing edits say why they are off.
+In the editor the drawing side takes adding, renaming, connecting, and deleting states and
+transitions, and dragging a state into a composite state. Other drawing edits say why they are
+off.
 
 ## What is read
 
@@ -26,7 +27,8 @@ work, and the source pane edits as usual. Drawing edits say why they are off.
 | `state c <<choice>>` | a small diamond |
 | `note left of s : text`, `note right of s` ... `end note` | a note beside the state, joined by a dashed line |
 | `direction TB\|BT\|LR\|RL` | the diagram's direction, or a composite state's |
-| `classDef`, `class s1,s2 name`, `s1:::name`, `style` | colors and strokes, as in flowcharts |
+| `classDef`, `class s1,s2 name,name`, `s1:::name`, `style` | colors and strokes, as in flowcharts |
+| `hide empty description`, `scale 350 width` | nothing: Mermaid reads and ignores them too |
 | `%%` comments, frontmatter `title`, `accTitle`, `accDescr` | as in flowcharts |
 
 A note left of a state sits above it in a left-to-right diagram, and one on the right sits below.
@@ -39,4 +41,6 @@ These are warnings on the line that has them, and the rest of the diagram is dra
 - `click`
 - floating notes (`note "text" as N`), which Mermaid parses but does not draw either
 - transitions between two concurrent regions of one composite state
+- transitions between a composite state and a state inside it
+- `--` outside a composite state (it separates regions only inside one)
 - other stereotypes, such as `<<history>>`, which draw as a plain state
