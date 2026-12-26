@@ -13,15 +13,18 @@
 // The window's behavior: GUISHE-* in spec/gui-shell.md, WYSIWY-* in spec/wysiwyg-editing.md.
 
 mod assist;
+mod board;
 mod document;
 mod drawing;
 mod export;
+mod flowcharts;
 mod fonts;
 mod graph;
 mod highlight;
 mod menu;
 mod navigation;
 mod paint;
+mod project;
 mod refusal;
 mod sequence;
 mod settings;
@@ -101,8 +104,13 @@ mod action {
             Save,
             /// Write the document to a chosen file.
             SaveAs,
+            /// Save all diagrams and the canvas as a project.
+            SaveProjectAs,
             /// Show or hide the source pane.
             ToggleSource,
+            /// Show or hide the project sidebar.
+            ToggleProject,
+            ToggleCanvasFullscreen,
             /// Close the focused window.
             CloseWindow,
             /// Quit the application.
@@ -377,6 +385,8 @@ pub(crate) fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("o"), Open, None),
         KeyBinding::new(secondary!("s"), Save, None),
         KeyBinding::new(secondary!("shift-s"), SaveAs, None),
+        KeyBinding::new(secondary!("shift-p"), SaveProjectAs, None),
+        KeyBinding::new(secondary!("b"), ToggleProject, None),
         KeyBinding::new(secondary!("e"), ToggleSource, None),
         KeyBinding::new(secondary!("i"), ToggleStyles, None),
         KeyBinding::new(next, NextDiagram, None),
@@ -384,6 +394,8 @@ pub(crate) fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("w"), CloseWindow, None),
         KeyBinding::new(secondary!("q"), Quit, None),
         KeyBinding::new(secondary!("shift-n"), AddNode, None),
+        KeyBinding::new(secondary!("shift-f"), ToggleCanvasFullscreen, None),
+        KeyBinding::new(secondary!("shift-m"), crate::board::ToggleMap, None),
         KeyBinding::new("enter", Rename, Some("Drawing")),
         KeyBinding::new("backspace", Delete, Some("Drawing")),
         KeyBinding::new("delete", Delete, Some("Drawing")),
@@ -463,6 +475,7 @@ pub(crate) fn menus(recent: &[PathBuf]) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Save", Save),
                 MenuItem::action("Save As...", SaveAs),
+                MenuItem::action("Save Project As...", SaveProjectAs),
                 MenuItem::action("Reload", Reload),
                 MenuItem::separator(),
                 MenuItem::action("Export as PNG...", ExportPng),
@@ -504,6 +517,9 @@ pub(crate) fn menus(recent: &[PathBuf]) -> Vec<Menu> {
         menu(
             "View",
             vec![
+                MenuItem::action("Full Screen Canvas", ToggleCanvasFullscreen),
+                MenuItem::action("Show or Hide Project", ToggleProject),
+                MenuItem::action("Show or Hide Minimap", crate::board::ToggleMap),
                 MenuItem::action("Show or Hide Source", ToggleSource),
                 MenuItem::action("Show or Hide Styles", ToggleStyles),
                 MenuItem::action("Show or Hide Fonts", ToggleFonts),
@@ -1001,11 +1017,11 @@ mod tests {
         };
         // macOS adds Hide sirene, Hide Others, and Show All, and keys for the first two.
         let mac = if cfg!(target_os = "macos") { 3 } else { 0 };
-        assert_eq!(all(&[]).len(), 52 + mac);
+        assert_eq!(all(&[]).len(), 56 + mac);
         let recent = [PathBuf::from("/a.mmd"), PathBuf::from("/b/c.mmd")];
         let names = all(&recent);
-        assert_eq!(names.len(), 54 + mac);
+        assert_eq!(names.len(), 58 + mac);
         assert!(names.contains(&"/b/c.mmd".to_owned()));
-        assert_eq!(key_bindings().len(), 41 + mac / 3 * 2);
+        assert_eq!(key_bindings().len(), 45 + mac / 3 * 2);
     }
 }

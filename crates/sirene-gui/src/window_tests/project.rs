@@ -1,0 +1,625 @@
+//! Saving and reopening a comparison workspace.
+use super::common::{open, open_another, source, write};
+use crate::{Save, SaveProjectAs, board::Board, document::Document, project::Project};
+use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
+
+#[gpui::test]
+fn project_round_trip_preserves_edits_positions_and_camera(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = "flowchart LR\nA --> B\n\nflowchart TD\nA --> C\n";
+    let original = write(dir.path(), "models.mmd", raw);
+    let path = dir.path().join("models.sirene");
+    let (v, vcx) = open(cx, Document::open(&original));
+    vcx.dispatch_action(SaveProjectAs);
+    vcx.run_until_parked();
+    let dest = path.clone();
+    cx.simulate_new_path_selection(move |_| Some(dest));
+    vcx.run_until_parked();
+    assert_eq!(source(&v, vcx), "flowchart LR\nA --> B\n\n");
+    let header = v.read_with(vcx, |v, _| {
+        assert!(!v.doc.is_edited());
+        let at = Board::camera(v.frame(), v.zoom, v.pan);
+        at.map(v.board.tiles[1].origin) + point(px(40.), px(-15.)) * v.zoom
+    });
+    let moved = header + point(px(-20.), px(50.));
+    vcx.simulate_mouse_down(header, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(moved, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(v.read_with(vcx, |v, _| v.doc.is_edited()));
+    assert_eq!(source(&v, vcx), "flowchart TD\nA --> C\n");
+    let expected = v.update(vcx, |v, cx| {
+        v.set_zoom(0.72, cx);
+        v.pan = point(px(83.), px(-120.));
+        v.board.tiles[1].origin
+    });
+    vcx.dispatch_action(Save);
+    vcx.run_until_parked();
+    let (reopened, other) = open_another(cx, Document::open(&path));
+    reopened.read_with(other, |v, _| {
+        assert_eq!(v.board.active, 1);
+        assert_eq!(v.board.tiles[1].origin, expected);
+        assert_eq!(v.zoom, 0.72);
+        assert_eq!(v.pan, point(px(83.), px(-120.)));
+        assert!(!v.doc.is_edited());
+    });
+    let duplicate = other.debug_bounds("duplicate-diagram").unwrap().center();
+    other.simulate_click(duplicate, Modifiers::none());
+    other.run_until_parked();
+    other.simulate_input("Ablation");
+    other.simulate_keystrokes("enter");
+    other.run_until_parked();
+    other.dispatch_action(Save);
+    other.run_until_parked();
+    let saved = Project::decode(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved.graphs.len(), 3);
+    assert_eq!(saved.graphs[2].name, "Ablation");
+    assert_eq!(saved.graphs[2].source, saved.graphs[1].source);
+    assert_eq!(std::fs::read_to_string(original).unwrap(), raw);
+}
+
+#[test]
+fn mixed_project_round_trips_and_rejects_invalid_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let md = write(
+        dir.path(),
+        "test.md",
+        "# Hello\n\n```mermaid\ngraph TD\nA\n```\n\n```dot\ndigraph {x -> y}\n```\n",
+    );
+    let path = dir.path().join("test.sirene");
+    let mut d = Document::open(&md);
+    d.save_as(path.clone()).unwrap();
+    assert!(d.show_block(1));
+    d.set_source("digraph {a -> b}\n".into());
+    d.save().unwrap();
+    let mut next = Document::open(&path);
+    assert_eq!(next.source, "digraph {a -> b}\n");
+    assert_eq!(next.lang(), Some(sirene_core::diagram::Lang::Dot));
+    next.save_as(dir.path().join("export.md")).unwrap();
+    assert_eq!(next.canvas_blocks(), d.canvas_blocks());
+    let text = std::fs::read_to_string(&path).unwrap();
+    for bad in [
+        text.replace("\"version\": 1", "\"version\": 99"),
+        text.replace("\"active\": 1", "\"active\": 5"),
+        text.replace("\"dot\"", "\"unknown\""),
+        "oops".into(),
+    ] {
+        std::fs::write(&path, &bad).unwrap();
+        let mut failed = Document::open(&path);
+        assert!(failed.read_error.is_some());
+        assert!(failed.save().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+    }
+}
+
+#[gpui::test]
+fn single_project_saves_through_the_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.sirene");
+    let mut doc = Document::from_source(None, "flowchart TD\nA --> B\n".into());
+    doc.save_as(path.clone()).unwrap();
+    let (v, cx) = open(cx, doc);
+    v.read_with(cx, |v, _| assert_eq!(v.board.tiles.len(), 1));
+    cx.update(|window, cx| {
+        v.read(cx).source.clone().update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_cursor_position(gpui::component::input::Position::new(1, 7), window, cx);
+        });
+    });
+    cx.simulate_input(" --> C");
+    cx.run_until_parked();
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    let mut next = Document::open(&path);
+    assert_eq!(next.source, "flowchart TD\nA --> B --> C\n");
+    next.save_as(dir.path().join("single.mmd")).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("single.mmd")).unwrap(),
+        next.source
+    );
+}
+
+#[gpui::test]
+fn project_panel_manages_diagrams(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.sirene");
+    let mut doc = Document::from_source(
+        None,
+        "flowchart LR\nA --> B\n\nflowchart LR\nA --> C\n".into(),
+    );
+    doc.save_as(path.clone()).unwrap();
+    let (viewer, vcx) = open(cx, doc);
+    let click = |vcx: &mut gpui::VisualTestContext, id: &'static str| {
+        let at = vcx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .center();
+        vcx.simulate_click(at, Modifiers::none());
+        vcx.run_until_parked();
+    };
+    assert!(vcx.debug_bounds("project-panel").is_some());
+    click(vcx, "project-toggle");
+    assert!(vcx.debug_bounds("project-panel").is_none());
+    vcx.dispatch_action(crate::ToggleProject);
+    vcx.run_until_parked();
+    click(vcx, "project-row-1");
+    assert_eq!(source(&viewer, vcx), "flowchart LR\nA --> C\n");
+    click(vcx, "rename-diagram");
+    vcx.simulate_input("Variant");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    click(vcx, "new-diagram");
+    vcx.simulate_input("Trial");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert_eq!(source(&viewer, vcx), crate::document::STARTER);
+    click(vcx, "project-row-0");
+    click(vcx, "delete-diagram");
+    vcx.simulate_prompt_answer("Cancel");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("project-row-2").is_some());
+    click(vcx, "delete-diagram");
+    vcx.simulate_prompt_answer("Delete");
+    vcx.run_until_parked();
+    assert_eq!(source(&viewer, vcx), "flowchart LR\nA --> C\n");
+    assert!(vcx.debug_bounds("project-row-2").is_none());
+    vcx.dispatch_action(Save);
+    vcx.run_until_parked();
+    let saved = Document::open(&path).project.unwrap();
+    assert_eq!(saved.graphs.len(), 2);
+    assert_eq!(saved.graphs[0].name, "Variant");
+    assert_eq!(saved.graphs[1].name, "Trial");
+    click(vcx, "project-row-1");
+    click(vcx, "delete-diagram");
+    vcx.simulate_prompt_answer("Delete");
+    vcx.run_until_parked();
+    click(vcx, "delete-diagram");
+    assert!(!vcx.has_pending_prompt());
+    assert_eq!(source(&viewer, vcx), "flowchart LR\nA --> C\n");
+}
+
+#[gpui::test]
+fn explorer_filter_and_outline_keep_the_correct_selection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("experiments.sirene");
+    let mut doc = Document::from_source(
+        None,
+        "flowchart LR\nA --> B\n\nflowchart LR\nQ[Query] --> K[Key]\n".into(),
+    );
+    doc.save_as(path).unwrap();
+    let (v, vcx) = open(cx, doc);
+    let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let at = cx.debug_bounds(id).unwrap().center();
+        assert!(
+            cx.debug_bounds("project-panel").unwrap().contains(&at),
+            "{id} outside panel"
+        );
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(vcx, "filter-project");
+    vcx.simulate_input("Diagram 2");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("project-row-0").is_none());
+    click(vcx, "project-row-1");
+    assert!(source(&v, vcx).contains("Query"));
+    click(vcx, "outline-node-0");
+    assert_eq!(v.read_with(vcx, |v, _| v.selected_nodes()), vec!["Q"]);
+    click(vcx, "outline-toggle");
+    assert!(vcx.debug_bounds("outline-node-0").is_none());
+    click(vcx, "filter-project");
+    click(vcx, "project-root");
+    assert!(vcx.debug_bounds("project-row-0").is_none());
+    click(vcx, "project-root");
+    click(vcx, "project-row-0");
+    assert!(source(&v, vcx).contains("A --> B"));
+    assert!(!v.read_with(vcx, |v, _| v.doc.is_edited()));
+}
+
+#[gpui::test]
+fn project_folds_traces_and_compares_without_changing_mermaid(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "trace.sirene",
+        include_str!("../../../../examples/architecture-diff.sirene"),
+    );
+    let (viewer, vcx) = open(cx, Document::open(&path));
+    let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let at = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    };
+    let before = source(&viewer, vcx);
+    let button = vcx
+        .update(|window, cx| viewer.update(cx, |v, _| v.fold_center("decoder", window).unwrap()));
+    vcx.simulate_click(button, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.dispatch_action(Save);
+    vcx.run_until_parked();
+    let doc = Document::open(&path);
+    assert!(doc.chart.subgraphs[0].is_collapsed());
+    assert_eq!(doc.source, before);
+    click(vcx, "fold-0");
+    click(vcx, "outline-node-0");
+    click(vcx, "trace-down");
+    viewer.read_with(vcx, |v, _| {
+        assert!(!v.doc.chart.subgraphs[0].is_collapsed());
+        assert_ne!(v.inspected_board().tiles[0].scene, v.board.tiles[0].scene);
+    });
+    click(vcx, "pin-diff");
+    click(vcx, "project-row-1");
+    viewer.read_with(vcx, |v, _| {
+        let overlay = v.inspected_board();
+        for i in 0..2 {
+            assert_ne!(overlay.tiles[i].scene, v.board.tiles[i].scene);
+        }
+        assert_eq!(v.doc.project.as_ref().unwrap().graphs[0].source, before);
+    });
+}
+
+#[gpui::test]
+fn outline_paths_clipboard_local_comparison_and_map(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "inspect.sirene",
+        include_str!("../../../../examples/architecture-diff.sirene"),
+    );
+    let (v, cx) = open(cx, Document::open(&path));
+    let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let at = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(cx, "fold-all");
+    assert!(cx.debug_bounds("outline-node-1").is_none());
+    click(cx, "expand-all");
+    let group = cx.debug_bounds("fold-0").unwrap();
+    assert!(cx.debug_bounds("outline-node-1").unwrap().origin.x >= group.origin.x);
+    click(cx, "outline-node-1");
+    let end = cx.debug_bounds("outline-node-2").unwrap().center();
+    cx.simulate_click(
+        end,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    cx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.selected_nodes()), vec!["S", "C"]);
+    click(cx, "trace-path");
+    v.read_with(cx, |v, _| {
+        assert_ne!(v.inspected_board().tiles[0].scene, v.board.tiles[0].scene)
+    });
+    v.update(cx, |v, _| v.menu_subgraph = Some("decoder".into()));
+    cx.dispatch_action(crate::menu::CompareGroup);
+    cx.run_until_parked();
+    v.update(cx, |v, cx| v.select(vec![], cx));
+    cx.dispatch_action(crate::menu::CopyFragment);
+    cx.run_until_parked();
+    click(cx, "project-row-1");
+    v.update(cx, |v, _| v.menu_subgraph = Some("decoder".into()));
+    cx.dispatch_action(crate::menu::CompareGroup);
+    cx.run_until_parked();
+    click(cx, "align-diff");
+    v.update(cx, |v, cx| {
+        let preview = v.display_board();
+        let center = |tile: usize, node: usize| {
+            let (lo, hi) = preview.tiles[tile]
+                .scene
+                .bounds(sirene_core::scene::Owner::Node(node))
+                .unwrap();
+            (lo.y + hi.y) * 0.5
+        };
+        assert!((center(0, 2) - center(1, 3)).abs() <= 1.);
+        assert!(v.dismiss_alignment(cx));
+    });
+    let raw = source(&v, cx);
+    cx.dispatch_action(crate::menu::PasteFragment);
+    cx.run_until_parked();
+    assert!(source(&v, cx).contains("subgraph copy"));
+    v.read_with(cx, |v, _| {
+        assert_eq!(v.doc.chart.subgraphs.len(), 2);
+        assert_eq!(v.selected_nodes().len(), 3);
+    });
+    cx.dispatch_action(crate::Undo);
+    cx.run_until_parked();
+    assert_eq!(source(&v, cx), raw);
+    let (at, pan) = v.read_with(cx, |v, _| {
+        (v.board.minimap(v.frame()).unwrap().0.center(), v.pan)
+    });
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert_ne!(v.read_with(cx, |v, _| v.pan), pan);
+}
+
+#[gpui::test]
+fn explorer_context_commands_target_the_clicked_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "menu.sirene",
+        include_str!("../../../../examples/architecture-diff.sirene"),
+    );
+    let (v, cx) = open(cx, Document::open(&path));
+    let pick = |cx: &mut gpui::VisualTestContext, id: &'static str, keys: &str| {
+        let at = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .center();
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    };
+    pick(cx, "project-row-1", "escape");
+    assert_eq!(v.read_with(cx, |v, _| v.board.active), 0);
+    pick(cx, "project-row-1", "down enter");
+    assert_eq!(v.read_with(cx, |v, _| v.board.active), 1);
+    pick(cx, "fold-0", "down enter");
+    assert!(v.read_with(cx, |v, _| v.doc.chart.subgraphs[0].is_collapsed()));
+    pick(cx, "fold-0", "down enter");
+    pick(cx, "outline-node-1", "down enter");
+    assert_eq!(v.read_with(cx, |v, _| v.selected_nodes()), vec!["B"]);
+    pick(cx, "outline-node-1", "up enter");
+    v.read_with(cx, |v, _| {
+        assert_ne!(v.inspected_board().tiles[1].scene, v.board.tiles[1].scene)
+    });
+    pick(cx, "project-row-0", "down down down down down enter");
+    pick(cx, "project-row-1", "down down down down down enter");
+    assert!(cx.debug_bounds("align-diff").is_some());
+    pick(cx, "project-row-0", "up enter");
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(v.read_with(cx, |v, _| v.board.tiles.len()), 2);
+    let filter = cx.debug_bounds("filter-project").unwrap().center();
+    cx.simulate_click(filter, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_input("depth");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-row-0").is_none());
+    pick(cx, "project-row-1", "down down enter");
+    cx.simulate_input("Variant");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        v.read_with(cx, |v, _| v.doc.project.as_ref().unwrap().graphs[1]
+            .name
+            .clone()),
+        "Variant"
+    );
+    pick(cx, "project-row-0", "down down down enter");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    v.read_with(cx, |v, _| {
+        let g = &v.doc.project.as_ref().unwrap().graphs;
+        assert_eq!(g.len(), 3);
+        assert_eq!(g[2].source, g[0].source);
+    });
+    pick(cx, "project-root", "down enter");
+    assert_eq!(v.read_with(cx, |v, _| v.board.tiles.len()), 4);
+}
+
+#[gpui::test]
+fn arrange_board_packs_all_tiles_and_restores_camera_on_undo(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut project = Project::decode(include_str!(
+        "../../../../examples/architecture-diff.sirene"
+    ))
+    .unwrap();
+    project.graphs[1].position = project.graphs[0].position;
+    project.graphs[0].folds.insert("decoder".into(), true);
+    project.graphs.push(project.graphs[0].clone());
+    project.active = 1;
+    let path = write(dir.path(), "arrange.sirene", &project.encode().unwrap());
+    let (v, cx) = open(cx, Document::open(&path));
+    let state = |cx: &mut gpui::VisualTestContext| {
+        v.read_with(cx, |v, _| {
+            (
+                v.board.tiles.iter().map(|t| t.origin).collect::<Vec<_>>(),
+                v.zoom,
+                v.pan,
+            )
+        })
+    };
+    let before = state(cx);
+    let click = |cx: &mut gpui::VisualTestContext| {
+        let at = cx.debug_bounds("arrange-diagrams").unwrap().center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(cx);
+    let arranged = state(cx);
+    assert_ne!(before.0, arranged.0);
+    v.read_with(cx, |v, _| {
+        assert_eq!(v.board.active, 1);
+        for (i, t) in v.board.tiles.iter().enumerate() {
+            for other in v.board.tiles.iter().skip(i + 1) {
+                assert!(
+                    other.origin.x >= t.origin.x + t.width() + 39.
+                        || other.origin.y >= t.origin.y + t.scene.height + 69.
+                );
+            }
+        }
+    });
+    click(cx);
+    assert_eq!(state(cx), arranged);
+    cx.dispatch_action(crate::Undo);
+    cx.run_until_parked();
+    assert_eq!(state(cx), before);
+    assert!(!v.read_with(cx, |v, _| v.doc.is_edited()));
+    cx.dispatch_action(crate::Redo);
+    cx.run_until_parked();
+    assert_eq!(state(cx), arranged);
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    let saved = Document::open(&path).project.unwrap();
+    for (i, g) in saved.graphs.iter().enumerate() {
+        assert_eq!(g.source, project.graphs[i].source);
+        assert_eq!(g.folds, project.graphs[i].folds);
+        assert_eq!(g.position, [arranged.0[i].x, arranged.0[i].y]);
+    }
+}
+
+fn canvas_click(cx: &mut gpui::VisualTestContext, id: &'static str) {
+    let at = cx
+        .debug_bounds(id)
+        .unwrap_or_else(|| panic!("missing {id}"))
+        .center();
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn canvas_bookmarks_links_notes_and_selection_export(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "tools.sirene",
+        include_str!("../../../../examples/architecture-diff.sirene"),
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    let original = source(&v, c);
+    canvas_click(c, "outline-node-0");
+    canvas_click(c, "canvas-tools");
+    canvas_click(c, "linked");
+    v.read_with(c, |v, _| {
+        assert_ne!(v.inspected_board().tiles[1].scene, v.board.tiles[1].scene)
+    });
+    let initial = v.read_with(c, |v, _| (v.zoom, v.pan));
+    canvas_click(c, "save-1");
+    v.update(c, |v, cx| v.set_zoom(1.7, cx));
+    c.run_until_parked();
+    canvas_click(c, "go-1");
+    assert_eq!(initial, v.read_with(c, |v, _| (v.zoom, v.pan)));
+    canvas_click(c, "canvas-tools");
+    canvas_click(c, "note");
+    c.simulate_input("Check projection");
+    c.simulate_keystrokes("enter");
+    c.run_until_parked();
+    c.dispatch_action(Save);
+    c.run_until_parked();
+    let p = Document::open(&path).project.unwrap();
+    assert_eq!(p.graphs[0].source, original);
+    assert_eq!(p.graphs[0].extras.slots[0].unwrap().zoom, initial.0);
+    assert_eq!(p.graphs[0].extras.notes["Q"], "Check projection");
+    canvas_click(c, "canvas-tools");
+    for ext in ["svg", "png"] {
+        canvas_click(c, if ext == "svg" { "part-svg" } else { "part-png" });
+        let out = dir.path().join(format!("part.{ext}"));
+        let dest = out.clone();
+        cx.simulate_new_path_selection(move |_| Some(dest));
+        c.run_until_parked();
+        let bytes = std::fs::read(out).unwrap();
+        if ext == "svg" {
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains("Check projection") && text.contains("Object Query"));
+            assert!(!text.contains("Cross Attention"));
+        } else {
+            assert!(bytes.starts_with(b"\x89PNG"))
+        }
+    }
+}
+
+#[gpui::test]
+fn semantic_zoom_and_focus_restore_the_full_graph(cx: &mut TestAppContext) {
+    use sirene_core::scene::{Owner, Primitive};
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "focus.sirene",
+        include_str!("../../../../examples/architecture-diff.sirene"),
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    canvas_click(c, "canvas-tools");
+    canvas_click(c, "semantic");
+    canvas_click(c, "canvas-tools");
+    for zoom in [0.32, 0.65] {
+        v.update(c, |v, cx| v.set_zoom(zoom, cx));
+        c.run_until_parked();
+        v.read_with(c, |v, _| {
+            for t in v.board.tiles.iter() {
+                assert_eq!(t.scene.bounds(Owner::Node(1)).is_some(), zoom >= 0.5);
+            }
+            assert!(!v.doc.is_edited());
+        });
+    }
+    let before = v.read_with(c, |v, _| (v.zoom, v.pan));
+    let title = c.update(|w, cx| {
+        v.update(cx, |v, _| {
+            let scene = v.scene(w);
+            let center = scene
+                .elements
+                .iter()
+                .find_map(|e| match &e.primitive {
+                    Primitive::Text { center, text, .. } if text == "Decoder" => Some(*center),
+                    _ => None,
+                })
+                .unwrap();
+            v.placement(w).map(center)
+        })
+    });
+    super::drawing::double_click(c, title);
+    v.read_with(c, |v, _| {
+        assert!(v.focused_group());
+        assert!(v.board.tiles[0].scene.bounds(Owner::Node(0)).is_some());
+        assert!(v.board.tiles[0].scene.bounds(Owner::Node(1)).is_some());
+    });
+    c.update(|w, cx| {
+        v.update(cx, |v, _| {
+            let scene = v.scene(w);
+            assert!(scene.bounds(Owner::Node(0)).is_none());
+            assert!(scene.bounds(Owner::Node(1)).is_some());
+        })
+    });
+    c.dispatch_action(crate::SelectAll);
+    c.run_until_parked();
+    assert_eq!(v.read_with(c, |v, _| v.selected_nodes()), ["S", "C", "F"]);
+    canvas_click(c, "focus-home");
+    v.read_with(c, |v, _| {
+        assert_eq!((v.zoom, v.pan), before);
+        assert!(v.board.tiles[0].scene.bounds(Owner::Node(0)).is_some());
+    });
+}
+
+#[gpui::test]
+fn align_and_space_update_existing_hints_as_single_edits(cx: &mut TestAppContext) {
+    let raw = "flowchart LR\nA --> B --> C\n%% sirene-node B 26 19\n";
+    let (v, c) = open(cx, Document::from_source(None, raw.into()));
+    v.update(c, |v, cx| {
+        v.select(
+            ["A", "B", "C"]
+                .iter()
+                .map(|k| crate::drawing::Item::Node(k.to_string()))
+                .collect(),
+            cx,
+        )
+    });
+    c.run_until_parked();
+    canvas_click(c, "canvas-tools");
+    canvas_click(c, "align-y");
+    canvas_click(c, "spread-x");
+    c.update(|w, cx| {
+        v.update(cx, |v, _| {
+            let bounds = |id: &str| crate::drawing::Item::Node(id.into());
+            let [(a, b), (d, e), (f, _)] =
+                ["A", "B", "C"].map(|k| v.item_bounds(&bounds(k), w).unwrap());
+            assert!((a.y - d.y).abs() <= px(1.) && (a.y - f.y).abs() <= px(1.));
+            assert!(((d.x - b.x) - (f.x - e.x)).abs() <= px(2.));
+        })
+    });
+    for _ in 0..2 {
+        c.dispatch_action(crate::Undo);
+        c.run_until_parked();
+    }
+    assert_eq!(source(&v, c), raw);
+}

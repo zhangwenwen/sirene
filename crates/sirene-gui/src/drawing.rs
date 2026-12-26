@@ -28,6 +28,11 @@ pub enum Item {
     Edge(usize),
 }
 
+pub(crate) enum Change {
+    Source(String, String),
+    Layout(crate::board::Snapshot, crate::board::Snapshot),
+}
+
 /// A pointer drag on the drawing.
 pub(crate) enum Drag {
     /// From node `from` toward the pointer at `at`, adding an edge where it ends.
@@ -36,8 +41,29 @@ pub(crate) enum Drag {
         start: Point<Pixels>,
         at: Point<Pixels>,
     },
+    BoxSelect {
+        start: Point<Pixels>,
+        at: Point<Pixels>,
+    },
+    Move {
+        guides: crate::viewer::guides::Guides,
+        nodes: Vec<String>,
+        id: String,
+        start: Point<Pixels>,
+        corner: Point<Pixels>,
+        pan: Point<Pixels>,
+        delta: (i32, i32),
+    },
     /// Moving the drawing with the pointer.
-    Pan { last: Point<Pixels> },
+    Tile {
+        last: Point<Pixels>,
+    },
+    Map {
+        at: Placement,
+    },
+    Pan {
+        last: Point<Pixels>,
+    },
 }
 
 /// How a new node is linked to an existing one.
@@ -67,6 +93,15 @@ fn chart(src: &str, lang: Option<Lang>) -> Flowchart {
 const SLOP: f32 = 4.0;
 /// How far the pointer moves before a press on a node becomes a drag.
 const DRAG: f32 = 4.0;
+
+fn group_delta(moved: Point<Pixels>, zoom: f32) -> (i32, i32) {
+    let (x, y) = (f32::from(moved.x), f32::from(moved.y));
+    if x.hypot(y) <= DRAG {
+        (0, 0)
+    } else {
+        ((x / zoom).round() as i32, (y / zoom).round() as i32)
+    }
+}
 /// Label of nodes made by AddNode.
 pub const NEW_NODE: &str = "New node";
 /// Title of subgraphs made by Group.
@@ -76,6 +111,13 @@ impl Viewer {
     /// Where the drawing lands in the drawing area from the last paint.
     pub fn placement(&mut self, window: &Window) -> Placement {
         let scene = self.scene(window);
+        if let Some(t) = self.board.tiles.get(self.board.active) {
+            let camera = crate::board::Board::camera(self.frame(), self.zoom, self.pan);
+            return Placement {
+                origin: camera.map(t.origin),
+                zoom: self.zoom,
+            };
+        }
         place(&scene, self.zoom, self.pan, self.frame())
     }
 
@@ -172,6 +214,7 @@ impl Viewer {
 
     /// Selects `items`; one item also selects its source in the pane (WYSIWY-9).
     pub fn select(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        self.selected_subgraph = None;
         self.selection = items;
         if let [item] = self.selection.as_slice() {
             let chart = &self.doc.chart;
@@ -185,8 +228,10 @@ impl Viewer {
                 .map(|r| usize::from(r.start())..usize::from(r.end()))
             };
             if let Some(range) = range {
-                self.source
-                    .update(cx, |s, cx| s.set_selected_range(range, cx));
+                let base = self.doc.source_offset();
+                self.source.update(cx, |s, cx| {
+                    s.set_selected_range(base + range.start..base + range.end, cx)
+                });
             }
         }
         cx.notify();
@@ -194,6 +239,13 @@ impl Viewer {
 
     /// Drops selected items that no longer exist, and a label field whose item is gone.
     pub(crate) fn prune(&mut self) {
+        if self
+            .selected_subgraph
+            .as_ref()
+            .is_some_and(|id| self.doc.chart.subgraph(id).is_none())
+        {
+            self.selected_subgraph = None;
+        }
         if self.doc.scene_edits() {
             let mut selection = std::mem::take(&mut self.selection);
             selection.retain(|i| self.sequence_owner(i).is_some());
@@ -229,18 +281,19 @@ impl Viewer {
     pub(crate) fn record(&mut self, edit: TextEdit, window: &mut Window, cx: &mut Context<Self>) {
         let before = self.doc.source.clone();
         let after = edit.apply(&before);
-        self.history.push((before, after));
+        self.history.push(Change::Source(before, after));
         self.future.clear();
         self.write(edit, window, cx);
     }
 
     /// Replaces text in the editor as one undoable edit, and takes the result at once.
     fn write(&mut self, edit: TextEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let base = self.doc.source_offset();
         self.source.update(cx, |s, cx| {
-            s.set_selected_range(edit.range, cx);
+            s.set_selected_range(base + edit.range.start..base + edit.range.end, cx);
             s.replace(edit.text, window, cx);
         });
-        self.edited(window, cx);
+        self.take_editor_text(false, window, cx);
     }
 
     pub(crate) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
@@ -249,18 +302,7 @@ impl Viewer {
             cx.propagate();
             return;
         }
-        let Some((before, after)) = self.history.pop() else {
-            return;
-        };
-        if self.doc.source != after {
-            self.history.clear();
-            self.future.clear();
-            return;
-        }
-        if let Some(e) = TextEdit::between(&after, &before) {
-            self.write(e, window, cx);
-        }
-        self.future.push((before, after));
+        self.restore_change(false, window, cx);
     }
 
     pub(crate) fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
@@ -268,18 +310,56 @@ impl Viewer {
             cx.propagate();
             return;
         }
-        let Some((before, after)) = self.future.pop() else {
+        self.restore_change(true, window, cx);
+    }
+
+    fn restore_change(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(change) = (if redo {
+            self.future.pop()
+        } else {
+            self.history.pop()
+        }) else {
             return;
         };
-        if self.doc.source != before {
-            self.history.clear();
-            self.future.clear();
-            return;
+        match &change {
+            Change::Source(before, after) => {
+                let (from, to) = if redo {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                if self.doc.source != *from {
+                    self.history.clear();
+                    self.future.clear();
+                    return;
+                }
+                if let Some(e) = TextEdit::between(from, to) {
+                    self.write(e, window, cx);
+                }
+            }
+            Change::Layout(before, after) => {
+                let (from, to) = if redo {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                if !from.matches(&self.board) {
+                    self.future.clear();
+                    return;
+                }
+                self.dismiss_alignment(cx);
+                self.place_tiles(&to.positions);
+                self.zoom = to.zoom;
+                self.pan = to.pan;
+                window.set_window_title(&self.doc.title());
+                cx.notify();
+            }
         }
-        if let Some(e) = TextEdit::between(&before, &after) {
-            self.write(e, window, cx);
+        if redo {
+            self.history.push(change)
+        } else {
+            self.future.push(change)
         }
-        self.history.push((before, after));
     }
 
     pub(crate) fn mouse_down(
@@ -289,6 +369,56 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.drawing_focus, cx);
+        if self.dismiss_alignment(cx) {
+            return;
+        }
+        let view = self.frame();
+        let scene = self.scene(window);
+        if !self.hide_map
+            && !self.focused_group()
+            && let Some(map) = self.board.map_content(&scene, view, self.zoom)
+            && let Some((bounds, mut at)) = map.minimap(view)
+            && bounds.contains(&e.position)
+        {
+            if !self.board.enabled() {
+                let zero = place(&scene, self.zoom, Point::default(), view);
+                at.origin += (view.center() - zero.origin) * (at.zoom / self.zoom);
+            }
+            self.pan = (at.origin - e.position) * (self.zoom / at.zoom);
+            self.drag = Some(Drag::Map { at });
+            cx.notify();
+            return;
+        }
+        if e.modifiers.shift
+            && self.doc.takes_shapes()
+            && self.item_at(e.position, window).is_none()
+        {
+            self.drag = Some(Drag::BoxSelect {
+                start: e.position,
+                at: e.position,
+            });
+            return;
+        }
+        if self.board.enabled() && !self.focused_group() {
+            let Some((i, header)) = self.board_hit(e.position) else {
+                self.select(Vec::new(), cx);
+                self.drag = Some(Drag::Pan { last: e.position });
+                return;
+            };
+            self.show_block(i, window, cx);
+            if header && e.click_count >= 2 && self.doc.project.is_some() {
+                self.leave_canvas(window, cx);
+                self.rename_diagram(window, cx);
+                return;
+            }
+            if header {
+                self.drag = Some(Drag::Tile { last: e.position });
+                return;
+            }
+        }
+        if self.canvas_fold_click(e, window, cx) {
+            return;
+        }
         let hit = self.item_at(e.position, window);
         if e.click_count >= 2 {
             self.drag = None;
@@ -308,6 +438,52 @@ impl Viewer {
                     self.add_linked(Shape::Rect, Link::None, scope, window, cx);
                 }
             }
+            return;
+        }
+        if e.modifiers.alt
+            && self.doc.takes_shapes()
+            && self.doc.read_only().is_none()
+            && let Some(Item::Node(id)) = &hit
+            && let Some((corner, _)) = self.item_bounds(&Item::Node(id.clone()), window)
+        {
+            if !self.selection.contains(&Item::Node(id.clone())) {
+                self.select(vec![Item::Node(id.clone())], cx);
+            }
+            self.drag = Some(Drag::Move {
+                guides: self.start_guides(id, window),
+                nodes: self.selected_nodes(),
+                id: id.clone(),
+                start: e.position,
+                corner,
+                pan: self.pan,
+                delta: (0, 0),
+            });
+            return;
+        }
+        if hit.is_none()
+            && !e.modifiers.shift
+            && self.doc.takes_shapes()
+            && self.doc.read_only().is_none()
+            && let Some(id) = self.subgraph_at(e.position, window)
+            && let Some((corner, _)) = self.subgraph_bounds(&id, window)
+        {
+            self.select(Vec::new(), cx);
+            self.selected_subgraph = Some(id.clone());
+            if let Some(s) = self.doc.chart.subgraph(&id) {
+                let base = self.doc.source_offset();
+                let range = base + usize::from(s.range.start())..base + usize::from(s.range.end());
+                self.source
+                    .update(cx, |s, cx| s.set_selected_range(range, cx));
+            }
+            self.drag = Some(Drag::Move {
+                guides: Default::default(),
+                nodes: Vec::new(),
+                id,
+                start: e.position,
+                corner,
+                pan: self.pan,
+                delta: (0, 0),
+            });
             return;
         }
         match hit {
@@ -341,23 +517,89 @@ impl Viewer {
                 if !e.modifiers.shift {
                     self.select(Vec::new(), cx);
                 }
-                self.drag = Some(Drag::Pan { last: e.position });
+                self.drag = if self.board.enabled() && !self.focused_group() && !e.modifiers.shift {
+                    Some(Drag::Tile { last: e.position })
+                } else {
+                    Some(Drag::Pan { last: e.position })
+                };
             }
+        }
+    }
+
+    fn cancel_drag(&mut self) {
+        if let Some(Drag::Move { pan, .. }) = self.drag.take() {
+            self.pan = pan;
+            self.invalidate_drawing();
+        }
+    }
+
+    // Compensate for the scene growing or being re-centered during a drag.
+    fn anchor_group(
+        &mut self,
+        id: &str,
+        corner: Point<Pixels>,
+        (x, y): (i32, i32),
+        window: &Window,
+    ) {
+        let bounds = if self.doc.chart.node(id).is_some() {
+            self.item_bounds(&Item::Node(id.to_owned()), window)
+        } else {
+            self.subgraph_bounds(id, window)
+        };
+        if let Some((actual, _)) = bounds {
+            self.pan += corner + point(px(x as f32 * self.zoom), px(y as f32 * self.zoom)) - actual;
         }
     }
 
     pub(crate) fn mouse_move(
         &mut self,
         e: &MouseMoveEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !e.dragging() {
-            self.drag = None;
+            self.cancel_drag();
             return;
         }
         match &mut self.drag {
+            Some(Drag::BoxSelect { at, .. }) => *at = e.position,
+            Some(Drag::Move {
+                guides,
+                id,
+                start,
+                corner,
+                delta,
+                ..
+            }) => {
+                let next = guides.snap(
+                    *corner,
+                    group_delta(e.position - *start, self.zoom),
+                    self.zoom,
+                );
+                if next == *delta {
+                    return;
+                }
+                *delta = next;
+                let (id, corner) = (id.clone(), *corner);
+                self.invalidate_drawing();
+                self.anchor_group(&id, corner, next, window);
+            }
             Some(Drag::Connect { at, .. }) => *at = e.position,
+            Some(Drag::Tile { last }) => {
+                let delta = e.position - *last;
+                if let Some(tile) =
+                    std::rc::Rc::make_mut(&mut self.board.tiles).get_mut(self.board.active)
+                {
+                    tile.origin.x += f32::from(delta.x) / self.zoom;
+                    tile.origin.y += f32::from(delta.y) / self.zoom;
+                    if let Some(p) = &mut self.doc.project {
+                        p.graphs[self.board.active].position = [tile.origin.x, tile.origin.y];
+                        window.set_window_title(&self.doc.title());
+                    }
+                }
+                *last = e.position;
+            }
+            Some(Drag::Map { at }) => self.pan = (at.origin - e.position) * (self.zoom / at.zoom),
             Some(Drag::Pan { last }) => {
                 self.pan += e.position - *last;
                 *last = e.position;
@@ -373,10 +615,56 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Drag::Connect { from, start, .. }) = self.drag.take() else {
+        let drag = self.drag.take();
+        if let Some(Drag::BoxSelect { start, .. }) = drag {
+            self.box_select(start, e.position, window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(Drag::Move {
+            nodes,
+            mut guides,
+            id,
+            start,
+            corner,
+            pan,
+            ..
+        }) = drag
+        {
+            self.pan = pan;
+            self.invalidate_drawing();
+            let (dx, dy) = guides.snap(
+                corner,
+                group_delta(e.position - start, self.zoom),
+                self.zoom,
+            );
+            if (dx, dy) != (0, 0)
+                && self.viewport.get().contains(&e.position)
+                && let Some(edit) = (if self.doc.chart.node(&id).is_some() {
+                    edit::offset_nodes(
+                        &self.doc.source,
+                        &nodes.into_iter().map(|n| (n, (dx, dy))).collect::<Vec<_>>(),
+                    )
+                } else {
+                    edit::move_subgraph(&self.doc.source, &id, dx, dy)
+                })
+            {
+                self.apply(edit, window, cx);
+                self.anchor_group(&id, corner, (dx, dy), window);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(Drag::Connect { from, start, .. }) = drag else {
             cx.notify();
             return;
         };
+        if let Some((i, header)) = self.board_hit(e.position)
+            && (header || i != self.board.active)
+        {
+            cx.notify();
+            return;
+        }
         let moved = e.position - start;
         let far = f32::from(moved.x).hypot(f32::from(moved.y)) > DRAG;
         // On a sequence diagram: a message to the participant released on, or to a new one.
@@ -507,8 +795,15 @@ impl Viewer {
         }
     }
 
-    pub(crate) fn deselect(&mut self, _: &Deselect, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn deselect(&mut self, _: &Deselect, window: &mut Window, cx: &mut Context<Self>) {
+        if self.label.is_none()
+            && self.drag.is_none()
+            && (self.pop_focus(cx) || self.leave_canvas(window, cx))
+        {
+            return;
+        }
         if self.label.is_none() {
+            self.cancel_drag();
             self.select(Vec::new(), cx);
         }
     }
@@ -602,7 +897,6 @@ impl Viewer {
     }
 
     /// The window bounds of subgraph `id` (top left, bottom right).
-    #[cfg(test)]
     pub fn subgraph_bounds(
         &mut self,
         id: &str,
@@ -956,8 +1250,14 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.drawing_focus, cx);
-        self.drag = None;
+        if self.dismiss_alignment(cx) {
+            return;
+        }
+        self.cancel_drag();
         self.menu_subgraph = None;
+        if let Some((i, _)) = self.board_hit(e.position) {
+            self.show_block(i, window, cx);
+        }
         match self.item_at(e.position, window) {
             Some(item) if !self.selection.contains(&item) => self.select(vec![item], cx),
             Some(_) => {}

@@ -7157,6 +7157,8 @@ dependencies = [
  "log",
  "lsp-types",
  "miniz_oxide 0.9.1",
+ "serde",
+ "serde_json",
  "sirene-core",
  "tempfile",
 ]

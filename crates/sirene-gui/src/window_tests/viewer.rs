@@ -215,3 +215,127 @@ fn open_windows_for_paths(cx: &mut TestAppContext) {
     assert_eq!(cx.windows().len(), 3);
     viewer.read_with(vcx, |v, _| assert!(v.is_blank()));
 }
+
+#[gpui::test]
+fn pinch_keeps_the_scene_point_under_the_pointer(cx: &mut TestAppContext) {
+    let (viewer, cx) = open(
+        cx,
+        Document::from_source(None, "flowchart LR\nA --> B --> C --> D\n".into()),
+    );
+    for multi in [false, true] {
+        if multi {
+            cx.update(|w, cx| {
+                viewer.update(cx, |v, cx| {
+                    v.set_document(
+                        Document::from_source(
+                            None,
+                            "flowchart TD\nA --> B\nflowchart LR\nX --> Y\n".into(),
+                        ),
+                        w,
+                        cx,
+                    )
+                })
+            });
+            cx.run_until_parked();
+        }
+        let anchor = viewer.update(cx, |v, cx| {
+            v.set_zoom(1., cx);
+            v.pan += point(px(-18.), px(31.));
+            v.frame().center() + point(px(48.), px(-35.))
+        });
+        cx.run_until_parked();
+        let pinch = |position, delta| gpui::PinchEvent {
+            position,
+            delta,
+            phase: TouchPhase::Moved,
+            ..Default::default()
+        };
+        let scene_point = |cx: &mut VisualTestContext| {
+            cx.update(|w, cx| {
+                viewer.update(cx, |v, _| {
+                    let at = v.placement(w);
+                    (anchor - at.origin) * (1. / at.zoom)
+                })
+            })
+        };
+        let before = scene_point(cx);
+        cx.simulate_event(pinch(point(px(10.), anchor.y), 0.5));
+        assert_eq!(viewer.read_with(cx, |v, _| v.zoom), 1.);
+        for (delta, expected) in [
+            (0.5, 1.5),
+            (-0.5, 0.75),
+            (20., MAX_ZOOM),
+            (-0.999, MIN_ZOOM),
+            (0., MIN_ZOOM),
+        ] {
+            cx.simulate_event(pinch(anchor, delta));
+            let after = scene_point(cx);
+            viewer.read_with(cx, |v, _| {
+                assert_eq!(v.zoom, expected);
+                assert!(!v.doc.is_edited());
+            });
+            assert!(
+                f32::from(after.x - before.x).abs() < 0.01
+                    && f32::from(after.y - before.y).abs() < 0.01,
+                "{before:?} -> {after:?}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn fullscreen_canvas_restores_panels_and_camera(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "full.sirene",
+        include_str!("../../../../examples/architecture-diff.sirene"),
+    );
+    let (v, cx) = open(cx, Document::open(&path));
+    let state =
+        |cx: &mut VisualTestContext| v.read_with(cx, |v, _| (v.zoom, v.pan, v.drawing_area()));
+    let before = state(cx);
+    assert!(cx.debug_bounds("project-panel").is_some());
+    let at = cx.debug_bounds("fullscreen-canvas").unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|w, _| w.is_fullscreen()));
+    assert!(cx.debug_bounds("exit-canvas").is_some());
+    assert!(cx.debug_bounds("project-panel").is_none());
+    assert!(cx.debug_bounds("shape-0").is_none());
+    let area = state(cx).2;
+    assert!(area.size.width > before.2.size.width);
+    assert!(area.size.height > before.2.size.height);
+    v.update(cx, |v, cx| {
+        v.set_zoom(1.9, cx);
+        v.pan = point(px(90.), px(50.));
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|w, _| w.is_fullscreen()));
+    assert!(cx.debug_bounds("project-panel").is_some());
+    assert_eq!(state(cx), before);
+}
+
+#[gpui::test]
+fn canvas_mode_respects_native_fullscreen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "a.mmd", "flowchart LR\nA --> B\n");
+    let (viewer, cx) = open(cx, Document::open(&path));
+    cx.update(|w, _| w.toggle_fullscreen());
+    let shortcut = format!("{SECONDARY}-shift-f");
+    cx.simulate_keystrokes(&shortcut);
+    cx.run_until_parked();
+    let at = cx.debug_bounds("exit-canvas").unwrap().center();
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.update(|w, _| w.is_fullscreen()));
+    assert!(cx.debug_bounds("fullscreen-canvas").is_some());
+    cx.simulate_keystrokes(&shortcut);
+    cx.run_until_parked();
+    cx.update(|w, _| w.toggle_fullscreen());
+    viewer.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("fullscreen-canvas").is_some());
+    assert!(!cx.update(|w, _| w.is_fullscreen()));
+}

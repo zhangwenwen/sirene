@@ -17,6 +17,18 @@ use crate::{
     SetRelationKind, SetRelationshipType, SetShape, SetStroke, ShorterEdge, Ungroup,
 };
 
+gpui::actions!(
+    sirene,
+    [
+        CopyFragment,
+        PasteFragment,
+        CompareGroup,
+        FoldGroup,
+        LayoutGroups,
+        ArrangeDiagrams
+    ]
+);
+
 /// The directions in Direction, with their names.
 pub const DIRECTIONS: [(&str, Direction); 4] = [
     ("Top to Bottom", Direction::TopBottom),
@@ -210,6 +222,26 @@ pub(crate) fn build(
                 why.is_some(),
             );
         }
+        if viewer.read(cx).doc.takes_shapes() {
+            if viewer.read(cx).menu_subgraph.is_some() {
+                menu = menu
+                    .separator()
+                    .menu("Collapse / Expand", Box::new(FoldGroup))
+                    .menu("Copy Subgraph", Box::new(CopyFragment));
+                if viewer.read(cx).doc.project.is_some() {
+                    menu = menu.menu("Compare Subgraph", Box::new(CompareGroup));
+                }
+            }
+            if viewer.read(cx).fragment.is_some() {
+                menu = menu.menu("Paste Module", Box::new(PasteFragment));
+            }
+            if !chart.subgraphs.is_empty() {
+                menu = menu.menu("Layout Subgraphs", Box::new(LayoutGroups));
+            }
+        }
+        if viewer.read(cx).board.tiles.len() > 1 {
+            menu = menu.menu("Arrange All Diagrams", Box::new(ArrangeDiagrams));
+        }
         return menu
             .separator()
             .menu("Select All", Box::new(SelectAll))
@@ -220,6 +252,12 @@ pub(crate) fn build(
     }
     if !nodes.is_empty() {
         menu = node_items(menu, &nodes, &chart, window, cx);
+        if viewer.read(cx).doc.takes_shapes() {
+            menu = menu.separator().menu("Copy Module", Box::new(CopyFragment));
+            if viewer.read(cx).fragment.is_some() {
+                menu = menu.menu("Paste Module", Box::new(PasteFragment));
+            }
+        }
         menu = layout_items(menu, &nodes, &chart, &src, window, cx);
     }
     if !edges.is_empty() {

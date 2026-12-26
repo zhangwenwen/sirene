@@ -43,7 +43,7 @@ fn click(cx: &mut VisualTestContext, at: Point<Pixels>, modifiers: Modifiers) {
     cx.run_until_parked();
 }
 
-fn double_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
+pub(super) fn double_click(cx: &mut VisualTestContext, at: Point<Pixels>) {
     for count in [1, 2] {
         cx.simulate_event(MouseDownEvent {
             position: at,
@@ -1253,4 +1253,51 @@ fn read_only_scene_nodes_ignore_graph_selection(cx: &mut TestAppContext) {
         assert!(selection(&viewer, vcx).is_empty());
         assert_eq!(viewer.read_with(vcx, |v, _| v.doc.source.clone()), source);
     }
+}
+
+#[gpui::test]
+fn marquee_moves_nodes_as_one_change(cx: &mut TestAppContext) {
+    let (v, c) = open(cx, Document::from_source(None, SRC.into()));
+    let (a, b, center) = c.update(|w, cx| {
+        v.update(cx, |v, _| {
+            (
+                v.item_bounds(&node("A"), w).unwrap().0,
+                v.item_bounds(&node("B"), w).unwrap().1,
+                v.item_center(&node("A"), w).unwrap(),
+            )
+        })
+    });
+    let pad = point(px(12.), px(12.));
+    for (start, end, mods) in [
+        (
+            a - pad,
+            b + pad,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        ),
+        (
+            center,
+            center + point(px(52.), px(24.)),
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        c.simulate_mouse_down(start, MouseButton::Left, mods);
+        c.simulate_mouse_move(end, MouseButton::Left, mods);
+        c.run_until_parked();
+        c.simulate_mouse_up(end, MouseButton::Left, mods);
+        c.run_until_parked();
+        assert_eq!(v.read_with(c, |v, _| v.selected_nodes()), ["A", "B"]);
+    }
+    v.read_with(c, |v, _| {
+        assert_eq!(v.doc.chart.subgraph_offsets["A"], (52, 24));
+        assert_eq!(v.doc.chart.subgraph_offsets["B"], (52, 24));
+    });
+    c.dispatch_action(crate::Undo);
+    c.run_until_parked();
+    assert_eq!(source(&v, c), SRC);
 }

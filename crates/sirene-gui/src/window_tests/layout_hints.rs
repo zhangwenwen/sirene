@@ -253,3 +253,198 @@ fn moving_statements(cx: &mut TestAppContext) {
     pick(cx, e, "up up enter");
     assert_eq!(source(&viewer, cx), src);
 }
+
+#[gpui::test]
+fn drag_subgraph_as_one_edit(cx: &mut TestAppContext) {
+    let src = "flowchart LR\nsubgraph outer [Encoder]\n  subgraph inner [Block]\n    A --> B\n  end\nend\nB --> C\n";
+    let (viewer, cx) = open_src(cx, src);
+    let start = corner(&viewer, cx, "outer");
+    let delta = point(px(36.), px(50.));
+    let a = center(&viewer, cx, &node("A"));
+    let b = center(&viewer, cx, &node("B"));
+    let c = center(&viewer, cx, &node("C"));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(start + delta, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(source(&viewer, cx), src);
+    assert_eq!(center(&viewer, cx, &node("A")), a + delta);
+    cx.simulate_mouse_up(start + delta, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(center(&viewer, cx, &node("B")), b + delta);
+    assert_eq!(center(&viewer, cx, &node("C")), c);
+    let moved = source(&viewer, cx);
+    assert!(moved.contains("%% sirene-offset 36 50"), "{moved}");
+    drag(cx, start + delta, start + delta + delta);
+    assert_eq!(source(&viewer, cx), moved.replace("36 50", "72 100"));
+    cx.dispatch_action(crate::Undo);
+    assert_eq!(source(&viewer, cx), moved);
+    cx.dispatch_action(crate::Undo);
+    assert_eq!(source(&viewer, cx), src);
+}
+
+#[gpui::test]
+fn subgraph_drag_respects_zoom_and_escape(cx: &mut TestAppContext) {
+    let (viewer, cx) = open_src(cx, SUB);
+    viewer.update(cx, |v, cx| v.set_zoom(1.5, cx));
+    cx.run_until_parked();
+    let from = corner(&viewer, cx, "s");
+    let to = from - point(px(30.), px(45.));
+    cx.simulate_click(from, Modifiers::none());
+    assert_eq!(
+        viewer
+            .read_with(cx, |v, _| v.selected_subgraph.clone())
+            .as_deref(),
+        Some("s")
+    );
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(source(&viewer, cx), SUB);
+    assert_eq!(corner(&viewer, cx, "s"), from);
+    drag(cx, from, to);
+    assert!(source(&viewer, cx).contains("%% sirene-offset -20 -30"));
+    assert_eq!(corner(&viewer, cx, "s"), to);
+}
+
+#[gpui::test]
+fn canvas_fold_keeps_nested_state_and_anchor(cx: &mut TestAppContext) {
+    let src = "flowchart TD\nsubgraph outer [Encoder]\nsubgraph inner [Block]\nA --> B\nend\nend\nB --> C\n";
+    let (viewer, cx) = open_src(cx, src);
+    let button = |cx: &mut VisualTestContext, id: &str| {
+        cx.update(|window, cx| viewer.update(cx, |v, _| v.fold_center(id, window)))
+    };
+    let click = |cx: &mut VisualTestContext, id: &str| {
+        let at = button(cx, id).unwrap();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        let delta = button(cx, id).unwrap() - at;
+        assert!(delta.x.abs() < px(0.1) && delta.y.abs() < px(0.1));
+    };
+    click(cx, "inner");
+    click(cx, "outer");
+    assert!(button(cx, "inner").is_none());
+    click(cx, "outer");
+    assert!(button(cx, "inner").is_some());
+    let visible = |cx: &mut VisualTestContext| {
+        cx.update(|w, cx| viewer.update(cx, |v, _| v.item_center(&node("A"), w).is_some()))
+    };
+    assert!(!visible(cx));
+    click(cx, "inner");
+    assert!(visible(cx));
+    assert_eq!(source(&viewer, cx), src);
+    assert!(!viewer.read_with(cx, |v, _| v.doc.is_edited()));
+}
+
+#[gpui::test]
+fn double_click_group_title_and_folded_body(cx: &mut TestAppContext) {
+    use sirene_core::scene::{Owner, Primitive};
+    let (viewer, cx) = open_src(cx, SUB);
+    let title = cx.update(|w, cx| {
+        viewer.update(cx, |v, _| {
+            let at = v.placement(w);
+            v.scene(w)
+                .elements
+                .iter()
+                .find_map(|e| match &e.primitive {
+                    Primitive::Text { center, .. } if e.owner == Owner::Cluster(0) => {
+                        Some(at.map(*center))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        })
+    });
+    double_click(cx, title);
+    assert!(viewer.read_with(cx, |v, _| v.focused_group()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!viewer.read_with(cx, |v, _| v.focused_group()));
+    let fold = cx.update(|w, cx| viewer.update(cx, |v, _| v.fold_center("s", w).unwrap()));
+    cx.simulate_click(fold, Modifiers::none());
+    cx.run_until_parked();
+    let at = cx.update(|w, cx| {
+        viewer.update(cx, |v, _| {
+            assert!(v.item_center(&node("C"), w).is_none());
+            let (lo, hi) = v.subgraph_bounds("s", w).unwrap();
+            lo + (hi - lo) * 0.5
+        })
+    });
+    double_click(cx, at);
+    center(&viewer, cx, &node("C"));
+    assert_eq!(source(&viewer, cx), SUB);
+}
+
+#[gpui::test]
+fn option_drag_node_updates_one_hint_and_undo(cx: &mut TestAppContext) {
+    let src = "flowchart TD\nsubgraph g [Block]\nA --> B\nend\nB --> C\n";
+    let (v, cx) = open_src(cx, src);
+    let start = center(&v, cx, &node("A"));
+    let destination = start + point(px(36.), px(20.));
+    let mods = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    cx.simulate_mouse_down(start, MouseButton::Left, mods);
+    cx.simulate_mouse_move(destination, MouseButton::Left, mods);
+    cx.run_until_parked();
+    assert_eq!(center(&v, cx, &node("A")), destination);
+    assert_eq!(source(&v, cx), src);
+    cx.simulate_mouse_up(destination, MouseButton::Left, mods);
+    cx.run_until_parked();
+    assert!(source(&v, cx).contains("%% sirene-node A 36 20"));
+    assert_eq!(center(&v, cx, &node("A")), destination);
+    cx.dispatch_action(crate::Undo);
+    cx.run_until_parked();
+    assert_eq!(source(&v, cx), src);
+}
+
+#[gpui::test]
+fn layout_subgraphs_is_idempotent_and_undoable(cx: &mut TestAppContext) {
+    let src = "flowchart TD\n%% keep me\nsubgraph first [First]\n  %% sirene-offset 30 15\n  subgraph inner [Block]\n    A --> B\n  end\nend\nsubgraph second [Second]\n  C --> D\nend\n%% sirene-node A 20 50\n";
+    let (v, cx) = open_src(cx, src);
+    let click = |cx: &mut VisualTestContext| {
+        let at = cx.debug_bounds("auto-layout").unwrap().center();
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(cx);
+    let after = source(&v, cx);
+    assert_ne!(after, src);
+    assert!(after.contains("%% keep me"));
+    assert!(!after.contains("sirene-node"));
+    cx.update(|w, cx| {
+        v.update(cx, |v, _| {
+            let (a, b) = v.subgraph_bounds("first", w).unwrap();
+            let (c, d) = v.subgraph_bounds("second", w).unwrap();
+            assert!(b.x < c.x || d.x < a.x || b.y < c.y || d.y < a.y);
+            assert_eq!(v.doc.chart.edges.len(), 2);
+            assert_eq!(v.doc.chart.parent("inner").unwrap().id, "first");
+        })
+    });
+    click(cx);
+    assert_eq!(source(&v, cx), after);
+    cx.dispatch_action(crate::Undo);
+    cx.run_until_parked();
+    assert_eq!(source(&v, cx), src);
+}
+
+#[gpui::test]
+fn connected_layout_restores_mermaid_routing_without_removing_comments(cx: &mut TestAppContext) {
+    let src = "flowchart LR\nsubgraph a [First]\n  %% sirene-offset 12 34\n  %% keep my note\n  X --> Y\nend\nsubgraph b [Second]\n  Z --> T\nend\nY -->|data| Z\n%% sirene-node Y 15 22\n";
+    let (v, cx) = open_src(cx, src);
+    cx.dispatch_action(crate::menu::LayoutGroups);
+    cx.run_until_parked();
+    let expected = src
+        .replace("  %% sirene-offset 12 34\n", "")
+        .replace("%% sirene-node Y 15 22\n", "");
+    assert_eq!(source(&v, cx), expected);
+    v.read_with(cx, |v, _| {
+        assert_eq!(v.doc.chart.edges.len(), 3);
+        assert!(v.doc.chart.subgraph_offsets.is_empty());
+    });
+    cx.dispatch_action(crate::Undo);
+    cx.run_until_parked();
+    assert_eq!(source(&v, cx), src);
+}

@@ -11,6 +11,10 @@ Select All act on that text instead.
 | secondary-n | New document |
 | secondary-o | Open |
 | secondary-s | Save |
+| secondary-shift-f | Toggle full-screen canvas (Escape to exit) |
+| secondary-b | Show or hide the Project sidebar |
+| secondary-shift-m | Show or hide the minimap |
+| secondary-shift-p | Save Project As |
 | secondary-shift-s | Save As |
 | secondary-r | Reload from disk |
 | secondary-shift-e | Export as PNG |
@@ -57,6 +61,9 @@ Select All act on that text instead.
 | Gesture | Action |
 |---|---|
 | click | Select a node or edge, or clear the selection on empty space |
+| shift-drag from empty space | Add enclosed flowchart nodes to selection |
+| alt-drag a node | Move selected nodes with alignment guides |
+| double-click an expanded subgraph title | Focus the group, Escape returns |
 | shift-click | Add to or remove from the selection |
 | double-click | Edit a label; on empty space, add a node |
 | right-click | The menu for the item under the pointer or the selection |

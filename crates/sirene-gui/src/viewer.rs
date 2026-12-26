@@ -1,5 +1,12 @@
 //! A window's document: the source pane beside the drawing (GUISHE-2, WYSIWY-1..6).
 
+mod arrange;
+mod folds;
+pub(crate) mod guides;
+mod inspection;
+mod project_panel;
+mod tools;
+
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -7,18 +14,19 @@ use std::time::Duration;
 
 use gpui::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui::component::input::{
-    self as text, Editor, EditorState, Escape, Input, InputEvent, Position, RopeExt,
+    self as text, Editor, EditorState, Escape, Input, InputEvent, InputState, Position, RopeExt,
 };
 use gpui::component::menu::{AppMenuBar, ContextMenuExt};
 use gpui::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui::component::{ActiveTheme, Theme as KitTheme, ThemeMode};
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, MouseButton, Pixels, Point, PromptLevel, Render,
-    ScrollEvent, Subscription, Task, Window, WindowAppearance, canvas, div, prelude::*, px,
+    App, Bounds, Context, Entity, FocusHandle, MouseButton, PinchEvent, Pixels, Point, PromptLevel,
+    Render, ScrollEvent, Subscription, Task, Window, WindowAppearance, canvas, div, prelude::*, px,
 };
 use sirene_core::Severity;
 use sirene_core::scene::{Scene, Theme};
 
+use crate::board::{Board, BoardPainter};
 use crate::document::{Disk, Document};
 use crate::drawing::{Drag, Item, LabelEdit};
 use crate::fonts::FontPanel;
@@ -42,11 +50,24 @@ const STYLES_WIDTH: f32 = 240.0;
 /// The status bar's height, the same with or without the diagram switcher (GUISHE-7).
 const STATUS_HEIGHT: f32 = 32.0;
 
+struct CanvasSession {
+    camera: crate::project::View,
+    hide_map: bool,
+    entered_native: bool,
+    seen_native: bool,
+}
+
 pub struct Viewer {
+    canvas_session: Option<CanvasSession>,
+    tools: tools::Tools,
     pub doc: Document,
     /// The source pane's editor.
     pub source: Entity<EditorState>,
     pub show_source: bool,
+    show_project: bool,
+    explorer: project_panel::Explorer,
+    inspection: inspection::Inspection,
+    folds: folds::CanvasFolds,
     /// The source pane's width, in pixels, as last dragged (GUISHE-11).
     pub source_width: f32,
     panes: Entity<ResizableState>,
@@ -56,10 +77,13 @@ pub struct Viewer {
     pub dark: bool,
     /// Selected nodes and edges, in selection order (WYSIWY-9).
     pub selection: Vec<Item>,
+    pub(crate) selected_subgraph: Option<String>,
     /// The open label field (WYSIWY-10).
     pub label: Option<LabelEdit>,
     pub(crate) drag: Option<Drag>,
+    pub(crate) hide_map: bool,
     /// The subgraph the right-click menu was opened on (WYSIWY-16).
+    pub(crate) fragment: Option<sirene_core::flowchart::Flowchart>,
     pub menu_subgraph: Option<String>,
     /// The styles panel beside the drawing, and whether it is shown (WYSIWY-17).
     pub styles: Entity<StylePanel>,
@@ -69,9 +93,9 @@ pub struct Viewer {
     pub show_fonts: bool,
     /// The drawing's font, as the settings last had it.
     pub(crate) diagram_font: FontChoice,
-    /// Drawing changes as (before, after) texts, for Undo and Redo (WYSIWY-13).
-    pub(crate) history: Vec<(String, String)>,
-    pub(crate) future: Vec<(String, String)>,
+    /// Source and board layout changes in drawing undo order.
+    pub(crate) history: Vec<crate::drawing::Change>,
+    pub(crate) future: Vec<crate::drawing::Change>,
     /// Fit the drawing once the drawing area is known (GUISHE-8).
     pub(crate) fit_pending: bool,
     /// The outcome of the last export or copy, shown in the status bar until the document
@@ -81,6 +105,8 @@ pub struct Viewer {
     pub menu_bar: Option<Entity<AppMenuBar>>,
     /// The recent files the menu bar was last built with.
     menu_recent: Vec<PathBuf>,
+    pub(crate) board: Board,
+    name_field: Option<(Entity<InputState>, Subscription)>,
     scene: Option<Rc<Scene>>,
     /// The shape bar's icons, in the current theme (WYSIWY-15).
     icons: Option<Rc<Vec<Scene>>>,
@@ -140,7 +166,7 @@ fn effective_dark(window: &Window, cx: &App) -> bool {
 
 impl Viewer {
     pub fn new(doc: Document, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let text = doc.source.clone();
+        let text = doc.editor_text().to_owned();
         let highlighter = crate::highlight::factory(doc.lang());
         let lang = doc.lang();
         let source = cx.new(|cx| {
@@ -164,6 +190,7 @@ impl Viewer {
             if v.diagram_font != *font {
                 v.diagram_font = font.clone();
                 v.scene = None;
+                v.board.restyle = true;
             }
             cx.notify();
             // Open Recent changed: rebuild the window's menus.
@@ -209,6 +236,12 @@ impl Viewer {
         let me = cx.entity().downgrade();
         let styles = cx.new(|cx| StylePanel::new(me, window, cx));
         let mut viewer = Self {
+            canvas_session: None,
+            tools: Default::default(),
+            show_project: doc.project.is_some(),
+            explorer: Default::default(),
+            inspection: Default::default(),
+            folds: Default::default(),
             doc,
             source,
             show_source,
@@ -218,8 +251,11 @@ impl Viewer {
             pan: Point::default(),
             dark,
             selection: Vec::new(),
+            selected_subgraph: None,
             label: None,
             drag: None,
+            hide_map: false,
+            fragment: None,
             menu_subgraph: None,
             styles,
             show_styles: false,
@@ -232,6 +268,8 @@ impl Viewer {
             notice: None,
             menu_bar,
             menu_recent,
+            board: Board::default(),
+            name_field: None,
             scene: None,
             icons: None,
             viewport: Rc::default(),
@@ -246,17 +284,48 @@ impl Viewer {
 
     /// Takes the editor's text after an edit (WYSIWY-2).
     pub(crate) fn edited(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_editor_text(true, window, cx);
+    }
+
+    pub(crate) fn take_editor_text(
+        &mut self,
+        follow_cursor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = self.source.read(cx).value().to_string();
+        let old = self.doc.flows.as_ref().map(|f| f.active);
         if self.doc.set_source(text) {
+            if follow_cursor && let Some(f) = &self.doc.flows {
+                let line = self.source.read(cx).cursor_position().line as usize + 1;
+                self.doc.show_block(f.at_line(line));
+            }
+            if old != self.doc.flows.as_ref().map(|f| f.active) {
+                self.clear_block_state();
+            }
             self.refresh(window, cx);
         }
     }
 
+    pub(crate) fn invalidate_drawing(&mut self) {
+        self.scene = None;
+        self.board.dirty = true;
+    }
+
     /// Redraws after the document changed: drawing, diagnostics, and title.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.scene = None;
+        self.invalidate_drawing();
         self.notice = None;
         self.prune();
+        if self
+            .tools
+            .stack
+            .iter()
+            .any(|(id, _)| self.doc.chart.subgraph(id).is_none())
+        {
+            self.clear_focus();
+        }
+        let base = self.doc.source_offset();
         let (problems, source) = (&self.doc.problems, &self.doc.source);
         self.source.update(cx, |s, cx| {
             let text = s.text().clone();
@@ -264,8 +333,8 @@ impl Viewer {
                 set.reset(&text);
                 for p in problems {
                     let range = underline(source, p.range.clone());
-                    let start = text.offset_to_position(range.start);
-                    let mut end = text.offset_to_position(range.end);
+                    let start = text.offset_to_position(base + range.start);
+                    let mut end = text.offset_to_position(base + range.end);
                     if end == start {
                         end.character += 1;
                     }
@@ -286,7 +355,7 @@ impl Viewer {
 
     /// Puts the document's text in the editor, keeping the cursor line where it still exists.
     fn load_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.doc.source.clone();
+        let text = self.doc.editor_text().to_owned();
         let highlighter = crate::highlight::factory(self.doc.lang());
         let lang = self.doc.lang();
         self.source.update(cx, |s, cx| {
@@ -308,34 +377,136 @@ impl Viewer {
     pub fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.doc.poll() {
             Disk::Unchanged => {}
-            Disk::Reloaded => self.load_source(window, cx),
+            Disk::Reloaded => self.after_reload(window, cx),
             Disk::Conflict => cx.notify(),
         }
     }
 
     /// Shows `doc` in place of the current document.
     pub fn set_document(&mut self, doc: Document, window: &mut Window, cx: &mut Context<Self>) {
+        self.board = Board::default();
         self.doc = doc;
         self.show_fresh(window, cx);
     }
 
     /// Starts over on the diagram the document shows: no selection or drawing history, fitted.
     fn show_fresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_canvas(window, cx);
+        self.show_project = self.doc.project.is_some();
+        self.explorer = Default::default();
+        self.inspection = Default::default();
+        self.folds = Default::default();
+        self.tools = Default::default();
         self.zoom = 1.0;
         self.pan = Point::default();
+        self.fit_pending = true;
+        self.reset_block(window, cx);
+    }
+
+    fn reset_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_block_state();
+        self.load_source(window, cx);
+        if let Some(f) = &self.doc.flows {
+            let at = Position::new((f.start().1 - 1) as u32, 0);
+            self.source
+                .update(cx, |s, cx| s.set_cursor_position(at, window, cx));
+        }
+    }
+
+    fn clear_block_state(&mut self) {
+        self.clear_focus();
+        self.tools.note = None;
+        self.name_field = None;
+        self.drag = None;
+        self.menu_subgraph = None;
         self.selection.clear();
+        self.selected_subgraph = None;
         self.label = None;
         self.history.clear();
         self.future.clear();
-        self.fit_pending = true;
-        self.load_source(window, cx);
+    }
+
+    pub(crate) fn rename_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.doc.project else {
+            return;
+        };
+        self.show_project = true;
+        self.explorer.filter = None;
+        self.explorer.collapsed = false;
+        self.explorer.scroll.scroll_to_item(p.active);
+        let name = p.graphs[p.active].name.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let sub = cx.subscribe_in(&input, window, |v, field, e: &InputEvent, window, cx| {
+            if matches!(
+                e,
+                InputEvent::Change | InputEvent::PressEnter { .. } | InputEvent::Blur
+            ) {
+                let name = field.read(cx).value().trim().to_owned();
+                if !name.is_empty()
+                    && let Some(p) = &mut v.doc.project
+                {
+                    p.graphs[p.active].name = name;
+                }
+                if !matches!(e, InputEvent::Change) {
+                    v.name_field = None;
+                }
+                v.board.dirty = true;
+                window.set_window_title(&v.doc.title());
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    window.focus(&v.drawing_focus, cx);
+                }
+                cx.notify();
+            }
+        });
+        self.name_field = Some((input.clone(), sub));
+        cx.defer_in(window, move |_, window, cx| {
+            input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            })
+        });
+        cx.notify();
+    }
+
+    fn add_diagram(&mut self, duplicate: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.doc.project else {
+            return;
+        };
+        let mut copy = if duplicate {
+            let mut graph = p.graphs[p.active].clone();
+            graph.name.push_str(" copy");
+            graph
+        } else {
+            crate::project::Graph::new(
+                p.graphs.len(),
+                crate::document::STARTER,
+                sirene_core::diagram::Lang::Mermaid,
+                p.graphs[p.active].position,
+            )
+        };
+        copy.position[0] = self.board.extent().1.x + 40.;
+        let i = p.graphs.len();
+        p.graphs.push(copy);
+        self.show_block(i, window, cx);
+        let scene = self.scene(window);
+        self.sync_board(window, scene);
+        self.fit_board(self.frame().size, 1., cx);
+        self.rename_diagram(window, cx);
     }
 
     /// Shows diagram block `i` of a Markdown file (WYSIWY-20).
     pub fn show_block(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.doc.show_block(i) {
             log::debug!("showing diagram {} of {}", i + 1, self.doc.name());
-            self.show_fresh(window, cx);
+            if self.board.enabled() {
+                self.board.active = i;
+                if self.doc.project.is_some() && self.explorer.filter.is_none() {
+                    self.explorer.scroll.scroll_to_item(i);
+                }
+                self.reset_block(window, cx);
+            } else {
+                self.show_fresh(window, cx);
+            }
         }
     }
 
@@ -349,7 +520,19 @@ impl Viewer {
         } else {
             n % count
         };
+        self.focus_diagram(i, window, cx);
+    }
+
+    fn focus_diagram(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.show_block(i, window, cx);
+        if self.board.enabled() {
+            let scene = self.scene(window);
+            let origin = self.board.tiles[i].origin;
+            self.pan = Point::new(
+                px(-(origin.x + scene.width / 2.) * self.zoom),
+                px(-(origin.y + scene.height / 2.) * self.zoom),
+            );
+        }
     }
 
     /// For a Markdown file with a block: previous and next buttons (disabled for one block)
@@ -373,7 +556,9 @@ impl Viewer {
                 .items_center()
                 .gap_1()
                 .child(step("previous-diagram", "<", true))
-                .child(if line == 0 {
+                .child(if self.doc.project.is_some() {
+                    format!("{n} of {count}")
+                } else if line == 0 {
                     // A Visio drawing's pages have no line.
                     format!("Page {n} of {count}")
                 } else {
@@ -401,6 +586,7 @@ impl Viewer {
             self.dark = dark;
             self.scene = None;
             self.icons = None;
+            self.board.restyle = true;
             KitTheme::change(theme_mode(dark), None, cx);
             cx.notify();
         }
@@ -420,7 +606,7 @@ impl Viewer {
     }
 
     /// The font the drawing's text is measured and painted in.
-    fn drawing_font(&self, window: &Window) -> gpui::Font {
+    pub(crate) fn drawing_font(&self, window: &Window) -> gpui::Font {
         let mut font = window.text_style().font();
         if let Some(family) = &self.diagram_font.family {
             font.family = family.clone().into();
@@ -438,7 +624,46 @@ impl Viewer {
             window,
             font: self.drawing_font(window),
         };
-        let scene = match self.doc.scene(&metrics, &theme) {
+        let block = self.doc.block_info().map_or(0, |(n, _, _)| n - 1);
+        let overrides = self
+            .folds
+            .temporary
+            .get(&block)
+            .filter(|m| self.doc.project.is_none() && !m.is_empty() && self.doc.takes_shapes());
+        let result = if (self.tools.simplified && self.doc.takes_shapes())
+            || overrides.is_some()
+            || matches!(self.drag, Some(Drag::Move { .. }))
+        {
+            // Preview the layout without changing the editor buffer or undo history.
+            let mut chart = self.doc.chart.clone();
+            if let Some(folds) = overrides {
+                crate::project::apply_folds(folds, &mut chart);
+            }
+            if self.tools.simplified {
+                crate::project::simplify(&mut chart);
+            }
+            if let Some(Drag::Move {
+                id,
+                nodes,
+                delta: (dx, dy),
+                ..
+            }) = &self.drag
+            {
+                for key in if nodes.is_empty() {
+                    std::slice::from_ref(id)
+                } else {
+                    nodes.as_slice()
+                } {
+                    let offset = chart.subgraph_offsets.entry(key.clone()).or_default();
+                    offset.0 += dx;
+                    offset.1 += dy;
+                }
+            }
+            sirene_core::scene::flowchart(&chart, &metrics, &self.doc.theme.apply(&theme))
+        } else {
+            self.doc.scene(&metrics, &theme)
+        };
+        let mut scene = match result {
             Ok(scene) => scene,
             Err(error) => {
                 let error = error.context("cannot draw the document");
@@ -447,7 +672,10 @@ impl Viewer {
                 crate::document::error_scene(&error, &theme)
             }
         };
+        self.tools.whole = self.focused_group().then(|| Rc::new(scene.clone()));
+        self.filter_focus(&mut scene);
         let scene = Rc::new(scene);
+        self.update_fold_controls(&scene, &metrics);
         self.scene = Some(scene.clone());
         scene
     }
@@ -471,7 +699,11 @@ impl Viewer {
         if !zoom.is_finite() {
             return;
         }
-        self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if self.board.enabled() {
+            self.pan *= zoom / self.zoom;
+        }
+        self.zoom = zoom;
         cx.notify();
     }
 
@@ -484,25 +716,42 @@ impl Viewer {
     }
 
     fn actual_size(&mut self, _: &ActualSize, _: &mut Window, cx: &mut Context<Self>) {
-        self.pan = Point::default();
         self.set_zoom(1.0, cx);
+        self.pan = Point::default();
+        if let Some(t) = self.board.tiles.get(self.board.active) {
+            self.pan = Point::new(
+                px(-t.origin.x - t.scene.width / 2.),
+                px(-t.origin.y - t.scene.height / 2.),
+            );
+        }
     }
 
     /// Whether the shape bar is shown: for the diagrams whose nodes take shapes, Mermaid
     /// flowcharts (WYSIWY-15).
     pub fn shows_shape_bar(&self) -> bool {
-        self.doc.takes_shapes()
+        self.canvas_session.is_none() && self.doc.takes_shapes()
     }
 
     /// The part of the last painted drawing area the drawing is placed in (GUISHE-2).
     pub fn frame(&self) -> Bounds<Pixels> {
-        frame(self.viewport.get(), self.shows_shape_bar())
+        frame(
+            self.viewport.get(),
+            self.canvas_session.is_none() && (self.shows_shape_bar() || self.board.enabled()),
+        )
     }
 
     /// Zooms so the whole drawing fits the last painted drawing area.
     fn fit_window(&mut self, _: &FitWindow, window: &mut Window, cx: &mut Context<Self>) {
         let scene = self.scene(window);
         let view = self.frame().size;
+        if self.focused_group() {
+            self.fit_focus(window, cx);
+            return;
+        }
+        if self.board.enabled() {
+            self.fit_board(view, MAX_ZOOM, cx);
+            return;
+        }
         if scene.width > 0.0 && scene.height > 0.0 && view.width > px(0.0) {
             let fit =
                 (f32::from(view.width) / scene.width).min(f32::from(view.height) / scene.height);
@@ -540,10 +789,66 @@ impl Viewer {
 
     fn reload_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.doc.reload();
-        self.load_source(window, cx);
+        self.after_reload(window, cx);
+    }
+
+    fn after_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .doc
+            .path
+            .as_deref()
+            .is_some_and(crate::project::is_project)
+        {
+            self.board = Board::default();
+            self.show_fresh(window, cx);
+        } else {
+            self.load_source(window, cx);
+        }
+    }
+
+    fn toggle_canvas(
+        &mut self,
+        _: &crate::ToggleCanvasFullscreen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.leave_canvas(window, cx) {
+            return;
+        }
+        let native = window.is_fullscreen();
+        self.canvas_session = Some(CanvasSession {
+            camera: self.current_view(),
+            hide_map: self.hide_map,
+            entered_native: !native,
+            seen_native: native,
+        });
+        self.hide_map = true;
+        window.focus(&self.drawing_focus, cx);
+        if !native {
+            window.toggle_fullscreen();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn leave_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.canvas_session.take() else {
+            return false;
+        };
+        if session.entered_native && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        self.zoom = session.camera.zoom;
+        self.pan = gpui::point(px(session.camera.pan[0]), px(session.camera.pan[1]));
+        self.hide_map = session.hide_map;
+        window.focus(&self.drawing_focus, cx);
+        cx.notify();
+        true
     }
 
     fn toggle_source(&mut self, _: &ToggleSource, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_canvas(window, cx) && self.show_source {
+            return;
+        }
         self.show_source = !self.show_source;
         let shown = self.show_source;
         settings::update(cx, |s| s.show_source = shown);
@@ -556,6 +861,9 @@ impl Viewer {
     }
 
     fn toggle_styles(&mut self, _: &ToggleStyles, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_canvas(window, cx) && self.show_styles {
+            return;
+        }
         self.show_styles = !self.show_styles;
         // Opening the panel edits the first class of the selection, if any (WYSIWY-17).
         if self.show_styles {
@@ -584,6 +892,9 @@ impl Viewer {
     }
 
     fn toggle_fonts(&mut self, _: &ToggleFonts, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leave_canvas(window, cx) && self.show_fonts {
+            return;
+        }
         self.show_fonts = !self.show_fonts;
         if self.show_fonts && self.fonts.is_none() {
             self.fonts = Some(cx.new(|cx| FontPanel::new(window, cx)));
@@ -642,6 +953,10 @@ impl Viewer {
         cx: &mut Context<Self>,
         approved: Option<&crate::document::SaveConflict>,
     ) -> bool {
+        let view = self.camera_snapshot();
+        if let Some(p) = &mut self.doc.project {
+            p.view = Some(view);
+        }
         let saved = self.doc.save_confirmed(approved).is_ok();
         self.refresh(window, cx);
         saved
@@ -649,10 +964,58 @@ impl Viewer {
 
     /// Asks for a path and saves there.
     pub fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.save_dialog(false, window, cx)
+    }
+
+    fn project_snapshot(&self) -> crate::project::Project {
+        let mut p = self.doc.to_project();
+        if self.doc.project.is_none() {
+            for (&index, extras) in &self.tools.temporary {
+                if let Some(g) = p.graphs.get_mut(index) {
+                    g.extras = extras.clone();
+                }
+            }
+        }
+        if self.board.enabled() {
+            for (g, t) in p.graphs.iter_mut().zip(self.board.tiles.iter()) {
+                g.position = [t.origin.x, t.origin.y];
+            }
+            p.view = Some(self.camera_snapshot());
+        }
+        p
+    }
+
+    fn camera_snapshot(&self) -> crate::project::View {
+        if let Some(session) = &self.canvas_session {
+            return session.camera;
+        }
+        self.tools
+            .stack
+            .first()
+            .map_or_else(|| self.current_view(), |(_, v)| *v)
+    }
+
+    fn save_dialog(
+        &mut self,
+        project: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
         let dir = crate::dialog_dir(self.doc.path.as_deref());
-        let name = match &self.doc.path {
-            Some(_) => self.doc.name(),
-            None => "diagram.mmd".to_owned(),
+        let name = if project {
+            let stem = self
+                .doc
+                .path
+                .as_deref()
+                .and_then(std::path::Path::file_stem)
+                .and_then(|s| s.to_str())
+                .unwrap_or("architecture");
+            format!("{stem}.sirene")
+        } else {
+            match &self.doc.path {
+                Some(_) => self.doc.name(),
+                None => "diagram.mmd".to_owned(),
+            }
         };
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
@@ -667,14 +1030,26 @@ impl Viewer {
                     return false;
                 }
             };
+            if project && !crate::project::is_project(&path) {
+                let error = sirene_core::Error::new("choose a .sirene filename to save a project");
+                let _ = this.update(cx, |v, cx| v.report_error(error, cx));
+                return false;
+            }
             log::debug!("save as {}", path.display());
             // A Markdown file's block saved alone leaves the file's other edits unsaved.
             let answer = match this.update_in(cx, |v, window, cx| {
                 v.doc.save_as_drops_edits(&path).then(|| {
+                    let message = if crate::project::is_project(&path) {
+                        "The project includes all diagrams. Unsaved surrounding Markdown will be lost."
+                    } else if sirene_core::markdown::is_markdown(&path) {
+                        "Markdown keeps the diagrams but discards project names and layout."
+                    } else {
+                        "Only the active diagram will be saved. Other unsaved edits will be lost."
+                    };
                     window.prompt(
                         PromptLevel::Warning,
-                        &format!("Save only the shown diagram, without {}?", v.doc.name()),
-                        Some("The unsaved edits to the Markdown file will be lost."),
+                        &format!("Save in another format and leave {}?", v.doc.name()),
+                        Some(message),
                         &["Save Diagram", "Cancel"],
                         cx,
                     )
@@ -733,14 +1108,21 @@ impl Viewer {
                 }
             }
             this.update_in(cx, |v, window, cx| {
-                let saved = v
-                    .doc
-                    .save_as_confirmed(path.clone(), conflict.as_ref())
-                    .is_ok();
+                let was_project = v.doc.project.is_some();
+                let to_project = crate::project::is_project(&path);
+                let snapshot = to_project.then(|| v.project_snapshot());
+                let saved = v.doc.save_as_with_canvas(path.clone(), conflict.as_ref(), snapshot).is_ok();
                 if saved {
                     crate::note_recent(&path, cx);
+                    if was_project != to_project {
+                        v.board = Board::default();
+                        v.show_fresh(window, cx);
+                    } else {
+                        v.load_source(window, cx);
+                    }
+                } else {
+                    v.refresh(window, cx);
                 }
-                v.refresh(window, cx);
                 saved
             })
             .unwrap_or(false)
@@ -862,11 +1244,48 @@ impl Viewer {
         crate::open_paths(rest, cx);
     }
 
-    fn scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Keep the point under the gesture fixed even when the drawing stops fitting
+    /// the frame, or the zoom reaches a limit.
+    fn zoom_at(
+        &mut self,
+        position: Point<Pixels>,
+        factor: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old = self.zoom;
+        if self.board.enabled() {
+            self.set_zoom(old * factor, cx);
+            self.pan += (position - self.frame().center()) * (1. - self.zoom / old);
+        } else {
+            let offset = position - self.placement(window).origin;
+            self.set_zoom(old * factor, cx);
+            let new_offset = position - self.placement(window).origin;
+            self.pan += new_offset - offset * (self.zoom / old);
+        }
+    }
+
+    fn pinch(&mut self, e: &PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspection.aligned.is_some() {
+            return;
+        }
+        if e.delta.is_finite() && e.delta != 0. {
+            self.zoom_at(e.position, 1. + e.delta, window, cx);
+        }
+    }
+
+    fn scroll(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspection.aligned.is_some() {
+            return;
+        }
         let delta = e.delta.pixel_delta(px(20.0));
         if e.modifiers.secondary(cx) {
             let factor = (-f32::from(delta.y) / 200.0).exp();
-            self.set_zoom(self.zoom * factor, cx);
+            if self.board.enabled() {
+                self.zoom_at(e.position, factor, window, cx);
+            } else {
+                self.set_zoom(self.zoom * factor, cx);
+            }
         } else {
             self.pan += delta;
             cx.notify();
@@ -936,7 +1355,9 @@ impl Viewer {
             self.toggle_source(&ToggleSource, window, cx);
         }
         self.source.update(cx, |s, cx| {
-            let at = s.text().offset_to_position(start);
+            let at = s
+                .text()
+                .offset_to_position(self.doc.source_offset() + start);
             s.set_cursor_position(at, window, cx);
             s.focus(window, cx);
         });
@@ -1003,8 +1424,33 @@ fn status_with_errors(
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // On macOS entering a native space is asynchronous. Only treat a return
+        // to windowed mode as an exit after observing fullscreen at least once.
+        if let Some(session) = &mut self.canvas_session {
+            if window.is_fullscreen() {
+                session.seen_native = true;
+            } else if session.seen_native {
+                self.leave_canvas(window, cx);
+            }
+        }
+        self.sync_detail();
+        let focused = self.focused_group();
+        let full = self.canvas_session.is_some();
         let theme = self.theme();
         let scene = self.scene(window);
+        self.sync_board(
+            window,
+            self.tools.whole.clone().unwrap_or_else(|| scene.clone()),
+        );
+        let hide_map = self.hide_map || focused;
+        let notes = if focused || !self.board.enabled() {
+            self.note_overlay(&scene)
+        } else {
+            None
+        };
+        let aligned = self.inspection.aligned.is_some();
+        let board = self.display_board();
+        let controls = self.folds.controls.clone();
         let (zoom, pan, fit) = (self.zoom, self.pan, self.fit_pending);
         let viewport = self.viewport.clone();
         let this = cx.entity().downgrade();
@@ -1015,13 +1461,21 @@ impl Render for Viewer {
         // The window's own lines are the kit theme's, not the diagram's.
         let rule = cx.theme().border;
         let accent = paint::color(theme.accent);
-        let selected = self.owners(&self.selection);
+        let mut selected = self.owners(&self.selection);
+        if let Some(id) = &self.selected_subgraph
+            && let Some(i) = self.doc.chart.subgraphs.iter().position(|s| s.id == *id)
+        {
+            selected.push(sirene_core::scene::Owner::Cluster(i));
+        }
+        let guides = self.guide_lines();
         let band = self.rubber_band(window);
-        let ring = self.drawing_focused(window);
+        let ring = !full && self.drawing_focused(window);
         let field = self.label_field(window, px(160.0));
         // The field covers the label it edits: opaque, with its text centered like a label.
         let field_bg = paint::color(theme.background);
         let shapes = self.shows_shape_bar();
+        // Keep the camera fixed when switching between diagrams with different toolbars.
+        let reserve_bar = !full && (shapes || board.enabled());
         let shape_bar = shapes.then(|| {
             crate::shape_bar::bar(
                 self.icons(window),
@@ -1049,6 +1503,7 @@ impl Render for Viewer {
             .h_full()
             .overflow_hidden()
             .on_scroll(cx.listener(Self::scroll))
+            .on_pinch(cx.listener(Self::pinch))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
@@ -1061,7 +1516,7 @@ impl Render for Viewer {
                         move |bounds, _, cx| {
                             viewport.set(bounds);
                             // The first paint after a document is shown fits it (GUISHE-8).
-                            let size = frame(bounds, shapes).size;
+                            let size = frame(bounds, reserve_bar).size;
                             fit.then(|| {
                                 this.update(cx, |v, cx| v.fit_on_open(&scene, size, cx))
                                     .ok()
@@ -1071,11 +1526,63 @@ impl Render for Viewer {
                         }
                     },
                     move |bounds, (zoom, pan), window, cx| {
-                        let at = place(&scene, zoom, pan, frame(bounds, shapes));
-                        paint::paint(&scene, &at, Some(&bounds), &drawing_font, window, cx);
+                        let view = frame(bounds, reserve_bar);
+                        let at = if board.enabled() {
+                            let camera = if aligned {
+                                board.overview_camera(view)
+                            } else {
+                                Board::camera(view, zoom, pan)
+                            };
+                            if focused {
+                                let at = Placement {
+                                    origin: camera.map(board.tiles[board.active].origin),
+                                    zoom,
+                                };
+                                paint::paint(&scene, &at, Some(&bounds), &drawing_font, window, cx);
+                            } else {
+                                board.paint(
+                                    &camera,
+                                    &bounds,
+                                    &theme,
+                                    &mut BoardPainter {
+                                        window,
+                                        cx,
+                                        font: &drawing_font,
+                                    },
+                                );
+                            }
+                            if aligned {
+                                return;
+                            }
+                            Placement {
+                                origin: camera.map(board.tiles[board.active].origin),
+                                zoom,
+                            }
+                        } else {
+                            let at = place(&scene, zoom, pan, view);
+                            paint::paint(&scene, &at, Some(&bounds), &drawing_font, window, cx);
+                            at
+                        };
+                        if let Some(notes) = notes {
+                            paint::paint(&notes, &at, Some(&bounds), &drawing_font, window, cx);
+                        }
                         paint::outline(&scene, &selected, &at, accent, window);
+                        for control in controls.iter() {
+                            control.paint(&at, &bounds, &theme, window);
+                        }
+                        for (a, b) in guides {
+                            paint::line(a, b, accent, window);
+                        }
                         if let Some((from, to)) = band {
                             paint::line(from, to, accent, window);
+                        }
+                        if !hide_map && let Some(map) = board.map_content(&scene, view, zoom) {
+                            let camera = if board.enabled() {
+                                Board::camera(view, zoom, pan)
+                            } else {
+                                at
+                            };
+                            map.paint_map(view, &camera, &theme, window);
                         }
                         if ring {
                             paint::focus_ring(bounds, accent, window);
@@ -1085,6 +1592,9 @@ impl Render for Viewer {
                 .size_full(),
             )
             .children(shape_bar)
+            .when(!aligned && (!full || focused), |d| {
+                d.child(self.canvas_tools(cx))
+            })
             .children(field.map(|(input, at, width)| {
                 div()
                     .absolute()
@@ -1095,7 +1605,11 @@ impl Render for Viewer {
                     .child(Input::new(&input).bg(field_bg).text_center())
             }))
             .context_menu(move |menu, window, cx| {
-                crate::menu::build(&menu_viewer, menu, window, cx)
+                if aligned {
+                    menu
+                } else {
+                    crate::menu::build(&menu_viewer, menu, window, cx)
+                }
             });
         // The source pane is as wide as last dragged, in any window (GUISHE-11).
         let panes = h_resizable("panes")
@@ -1113,7 +1627,7 @@ impl Render for Viewer {
                     .size_range(px(settings::SOURCE_MIN)..px(4000.0))
                     // Window resizes go to the drawing.
                     .fixed()
-                    .visible(self.show_source)
+                    .visible(!full && self.show_source)
                     .child(
                         div()
                             .id("source")
@@ -1138,7 +1652,7 @@ impl Render for Viewer {
                         .flex_row()
                         .size_full()
                         .child(drawing)
-                        .when(self.show_styles, |d| {
+                        .when(!full && self.show_styles, |d| {
                             d.child(
                                 div()
                                     .id("styles-pane")
@@ -1150,19 +1664,29 @@ impl Render for Viewer {
                                     .child(self.styles.clone()),
                             )
                         })
-                        .children(self.fonts.clone().filter(|_| self.show_fonts).map(|fonts| {
-                            div()
-                                .id("fonts-pane")
-                                .w(px(STYLES_WIDTH))
-                                .h_full()
-                                .flex_none()
-                                .border_l_1()
-                                .border_color(rule)
-                                .child(fonts)
-                        })),
+                        .children(self.fonts.clone().filter(|_| !full && self.show_fonts).map(
+                            |fonts| {
+                                div()
+                                    .id("fonts-pane")
+                                    .w(px(STYLES_WIDTH))
+                                    .h_full()
+                                    .flex_none()
+                                    .border_l_1()
+                                    .border_color(rule)
+                                    .child(fonts)
+                            },
+                        )),
                 ),
             );
-        let body = div().flex().flex_row().flex_1().min_h_0().w_full();
+        let body = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .when(!full && self.show_project, |d| {
+                d.child(self.project_panel(cx))
+            });
         div()
             .track_focus(&self.focus)
             .key_context("Viewer")
@@ -1175,7 +1699,9 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::export_svg))
             .on_action(cx.listener(Self::copy_image))
             .on_action(cx.listener(Self::reload))
+            .on_action(cx.listener(Self::toggle_canvas))
             .on_action(cx.listener(Self::toggle_source))
+            .on_action(cx.listener(Self::toggle_project))
             .on_action(cx.listener(Self::toggle_styles))
             .on_action(cx.listener(Self::toggle_fonts))
             .on_action(cx.listener(Self::about))
@@ -1183,12 +1709,29 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::previous_diagram))
             .on_action(cx.listener(Self::save_action))
             .on_action(cx.listener(Self::save_as_action))
+            .on_action(cx.listener(|v, _: &crate::SaveProjectAs, window, cx| {
+                v.save_dialog(true, window, cx).detach()
+            }))
             .on_action(cx.listener(Self::close))
             .on_action(cx.listener(Self::open))
             .on_action(cx.listener(Self::add_node))
             .on_action(cx.listener(Self::add_node_before))
             .on_action(cx.listener(Self::add_shape))
             .on_action(cx.listener(Self::set_direction))
+            .on_action(cx.listener(Self::copy_fragment))
+            .on_action(cx.listener(Self::paste_fragment))
+            .on_action(cx.listener(Self::compare_group))
+            .on_action(cx.listener(Self::menu_fold))
+            .on_action(
+                cx.listener(|v, _: &crate::menu::LayoutGroups, w, cx| v.arrange_groups(w, cx)),
+            )
+            .on_action(
+                cx.listener(|v, _: &crate::menu::ArrangeDiagrams, w, cx| v.arrange_board(w, cx)),
+            )
+            .on_action(cx.listener(|v, _: &crate::board::ToggleMap, _, cx| {
+                v.hide_map = !v.hide_map;
+                cx.notify();
+            }))
             .on_action(cx.listener(Self::group))
             .on_action(cx.listener(Self::ungroup))
             .on_action(cx.listener(Self::keep_together))
@@ -1218,7 +1761,8 @@ impl Render for Viewer {
             .flex_col()
             .bg(paint::color(theme.background))
             .text_color(paint::color(theme.text))
-            .children(self.menu_bar.clone().map(|bar| {
+            .relative()
+            .children(self.menu_bar.clone().filter(|_| !full).map(|bar| {
                 div()
                     .id("menu-bar")
                     .h(px(30.0))
@@ -1228,31 +1772,129 @@ impl Render for Viewer {
                     .border_color(rule)
                     .child(bar)
             }))
-            .child(body.child(panes))
-            .child(
-                div()
-                    .id("status-bar")
-                    .flex()
-                    .flex_none()
-                    .justify_between()
-                    .gap_4()
-                    .h(px(STATUS_HEIGHT))
-                    .px_2()
-                    .text_sm()
-                    .border_t_1()
-                    .border_color(rule)
-                    .items_center()
-                    .child(self.status_text(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .children(self.block_switcher(cx))
-                            .child(format!("{:.0}%", self.zoom * 100.0)),
-                    ),
-            )
+            .child(body.child(div().flex_1().min_w_0().h_full().child(panes)))
+            .when(full, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .right(px(10.))
+                        .debug_selector(|| "exit-canvas".into())
+                        .child(
+                            Button::new("exit-canvas")
+                                .compact()
+                                .ghost()
+                                .label("Esc")
+                                .tooltip("Exit full screen canvas (Esc)")
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.leave_canvas(w, cx);
+                                })),
+                        ),
+                )
+            })
+            .when(!full, |root| {
+                root.child(
+                    div()
+                        .id("status-bar")
+                        .flex()
+                        .flex_none()
+                        .justify_between()
+                        .gap_4()
+                        .h(px(STATUS_HEIGHT))
+                        .px_2()
+                        .text_sm()
+                        .border_t_1()
+                        .border_color(rule)
+                        .items_center()
+                        .child(
+                            div().debug_selector(|| "project-toggle".into()).child(
+                                Button::new("project-toggle")
+                                    .icon(gpui::component::IconName::PanelLeft)
+                                    .tooltip("Show or hide project sidebar")
+                                    .ghost()
+                                    .compact()
+                                    .label("Project")
+                                    .on_click(cx.listener(|v, _, window, cx| {
+                                        v.toggle_project(&crate::ToggleProject, window, cx)
+                                    })),
+                            ),
+                        )
+                        .child(self.status_text(cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .when(
+                                    self.board.tiles.len() > 1
+                                        || (self.doc.takes_shapes()
+                                            && !self.doc.chart.subgraphs.is_empty()),
+                                    |d| {
+                                        let board = self.board.tiles.len() > 1;
+                                        d.child(
+                                            div().debug_selector(|| "auto-layout".into()).child(
+                                                Button::new("auto-layout")
+                                                    .ghost()
+                                                    .compact()
+                                                    .label("Layout")
+                                                    .tooltip(if board {
+                                                        "Arrange all diagrams"
+                                                    } else {
+                                                        "Layout subgraphs and reset manual offsets"
+                                                    })
+                                                    .on_click(cx.listener(move |v, _, w, cx| {
+                                                        if board {
+                                                            v.arrange_board(w, cx)
+                                                        } else {
+                                                            v.arrange_groups(w, cx)
+                                                        }
+                                                    })),
+                                            ),
+                                        )
+                                    },
+                                )
+                                .when(self.board.enabled(), |d| {
+                                    let button = |id: &'static str, label: &'static str, format| {
+                                        Button::new(id).ghost().compact().label(label).on_click(
+                                            cx.listener(move |v, _, window, cx| {
+                                                v.export_dialog(format, true, window, cx).detach()
+                                            }),
+                                        )
+                                    };
+                                    d.child("Canvas")
+                                        .child(button(
+                                            "canvas-svg",
+                                            "SVG",
+                                            crate::export::Format::Svg,
+                                        ))
+                                        .child(button(
+                                            "canvas-png",
+                                            "PNG",
+                                            crate::export::Format::Png,
+                                        ))
+                                })
+                                .children(self.block_switcher(cx))
+                                .child(format!("{:.0}%", self.zoom * 100.0))
+                                .child(
+                                    div().debug_selector(|| "fullscreen-canvas".into()).child(
+                                        Button::new("fullscreen-canvas")
+                                            .ghost()
+                                            .compact()
+                                            .icon(gpui::component::IconName::Maximize)
+                                            .tooltip("Full screen canvas")
+                                            .on_click(cx.listener(|v, _, w, cx| {
+                                                v.toggle_canvas(
+                                                    &crate::ToggleCanvasFullscreen,
+                                                    w,
+                                                    cx,
+                                                )
+                                            })),
+                                    ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 

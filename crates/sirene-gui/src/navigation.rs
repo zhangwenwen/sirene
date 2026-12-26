@@ -19,7 +19,19 @@ pub const PAN_FAR: f32 = 200.0;
 
 impl Viewer {
     /// The pan that puts scene point `c` in the middle of `view` at `zoom`.
-    fn pan_to(&mut self, c: Pt, zoom: f32, view: Bounds<Pixels>, window: &Window) -> Point<Pixels> {
+    pub(crate) fn pan_to(
+        &mut self,
+        c: Pt,
+        zoom: f32,
+        view: Bounds<Pixels>,
+        window: &Window,
+    ) -> Point<Pixels> {
+        if let Some(t) = self.board.tiles.get(self.board.active) {
+            return point(
+                px(-(t.origin.x + c.x) * zoom),
+                px(-(t.origin.y + c.y) * zoom),
+            );
+        }
         let scene = self.scene(window);
         let free = |side: Pixels, len: f32| (side - px(len * zoom)).max(px(0.0));
         let free = point(
@@ -49,6 +61,10 @@ impl Viewer {
     ) -> (f32, Point<Pixels>) {
         if self.fit_pending && view.width > px(0.0) && view.height > px(0.0) {
             self.fit_pending = false;
+            if self.board.enabled() {
+                self.fit_board(view, 1., cx);
+                return (self.zoom, self.pan);
+            }
             let fit =
                 (f32::from(view.width) / scene.width).min(f32::from(view.height) / scene.height);
             if fit < 1.0 {
@@ -77,8 +93,8 @@ impl Viewer {
             .min(room(view.size.height) / (hi.y - lo.y).max(1.0))
             .clamp(MIN_ZOOM, SELECTION_ZOOM.min(MAX_ZOOM));
         let mid = Pt::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
-        self.pan = self.pan_to(mid, zoom, view, window);
         self.set_zoom(zoom, cx);
+        self.pan = self.pan_to(mid, zoom, view, window);
     }
 
     /// Pans so `item` is in the middle of the drawing area, when any of it is outside.
@@ -113,29 +129,41 @@ impl Viewer {
     }
 
     /// Selects every node, then every edge.
-    pub(crate) fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_all(
+        &mut self,
+        _: &SelectAll,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.label.is_some() {
             cx.propagate();
             return;
         }
-        let items = match (self.doc.sequence(), self.doc.mindmap(), self.doc.timeline()) {
-            (Some(seq), _, _) => (seq.participants.iter().map(|p| Item::Node(p.id.clone())))
-                .chain((0..seq.messages().count()).map(Item::Edge))
-                .collect(),
-            (_, Some(map), _) => (0..map.nodes.len())
-                .map(|i| Item::Node(i.to_string()))
-                .collect(),
-            (_, _, Some(t)) => (0..t.periods().count())
-                .map(|i| Item::Node(i.to_string()))
-                .chain((0..t.periods().map(|(_, p)| p.events.len()).sum()).map(Item::Edge))
-                .collect(),
-            (None, None, None) => {
-                let chart = &self.doc.chart;
-                (chart.nodes.iter().map(|n| Item::Node(n.id.clone())))
-                    .chain((0..chart.edges.len()).map(Item::Edge))
-                    .collect()
-            }
-        };
+        let mut items: Vec<Item> =
+            match (self.doc.sequence(), self.doc.mindmap(), self.doc.timeline()) {
+                (Some(seq), _, _) => (seq.participants.iter().map(|p| Item::Node(p.id.clone())))
+                    .chain((0..seq.messages().count()).map(Item::Edge))
+                    .collect(),
+                (_, Some(map), _) => (0..map.nodes.len())
+                    .map(|i| Item::Node(i.to_string()))
+                    .collect(),
+                (_, _, Some(t)) => (0..t.periods().count())
+                    .map(|i| Item::Node(i.to_string()))
+                    .chain((0..t.periods().map(|(_, p)| p.events.len()).sum()).map(Item::Edge))
+                    .collect(),
+                (None, None, None) => {
+                    let chart = &self.doc.chart;
+                    (chart.nodes.iter().map(|n| Item::Node(n.id.clone())))
+                        .chain((0..chart.edges.len()).map(Item::Edge))
+                        .collect()
+                }
+            };
+        if self.focused_group() || self.simple_view() {
+            let scene = self.scene(window);
+            let visible: std::collections::HashSet<_> =
+                scene.elements.iter().map(|e| e.owner).collect();
+            items.retain(|item| self.owner(item).is_some_and(|o| visible.contains(&o)));
+        }
         self.select(items, cx);
     }
 
@@ -162,6 +190,18 @@ impl Viewer {
             Some(k) => (k as isize + step).rem_euclid(n as isize) as usize,
             None if step > 0 => 0,
             None => n - 1,
+        };
+        let next = if self.focused_group() || self.simple_view() {
+            let scene = self.scene(window);
+            let Some(i) = (0..n)
+                .map(|i| (next as isize + step * i as isize).rem_euclid(n as isize) as usize)
+                .find(|&i| scene.bounds(Owner::Node(i)).is_some())
+            else {
+                return;
+            };
+            i
+        } else {
+            next
         };
         let item = Item::Node(self.doc.chart.nodes[next].id.clone());
         self.select(vec![item.clone()], cx);

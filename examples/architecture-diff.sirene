@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "active": 0,
+  "view": null,
+  "graphs": [
+    {
+      "name": "Baseline",
+      "language": "mermaid",
+      "source": "flowchart TD\n    Q[Object Query] --> S\n    subgraph decoder [Decoder]\n        S[Self Attention] --> C[Cross Attention]\n        C --> F[FFN]\n    end\n    V[Visual Features] --> C\n    F --> O[Updated Query]\n",
+      "position": [0, 0]
+    },
+    {
+      "name": "Depth attention",
+      "language": "mermaid",
+      "source": "flowchart TD\n    A[Object Query] --> B\n    subgraph decoder [Decoder]\n        B[Self Attention] --> D[Depth Attention] --> C[Cross Attention]\n        C --> F[FFN]\n    end\n    Z[Depth Features] --> D\n    V[Visual Features] --> C\n    F --> O[Updated Query]\n",
+      "position": [540, 0]
+    }
+  ]
+}

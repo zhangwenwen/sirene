@@ -1,5 +1,7 @@
 //! A diagram file and its parsed contents (GUISHE-3, WYSIWY-3..5, WYSIWY-7).
 
+use crate::flowcharts::Flowcharts;
+use crate::project::{self, Project, is_project};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -134,6 +136,8 @@ pub struct Document {
     pub saved: String,
     /// The Markdown file around the diagram, for a `.md` or `.markdown` path.
     pub markdown: Option<Markdown>,
+    pub flows: Option<Flowcharts>,
+    pub project: Option<Project>,
     /// The diagram as a graph: the one drawn, selected, and edited. Empty for the other types.
     pub chart: Flowchart,
     /// A diagram of a type not lowered to the graph model, drawn read-only (LANGS-2).
@@ -212,6 +216,16 @@ impl Document {
     /// A document showing `source`, which counts as saved. For a Markdown `path`, `source` is the
     /// file's text and the document shows its first diagram block.
     pub fn from_source(path: Option<PathBuf>, source: String) -> Self {
+        if path.as_deref().is_some_and(is_project) {
+            let mut doc = Self::from_source(None, String::new());
+            doc.path = path;
+            match Project::decode(&source) {
+                Ok(project) => doc.use_project(project),
+                Err(error) => doc.read_error = Some(error),
+            }
+            doc.saved = source;
+            return doc;
+        }
         let markdown = path
             .as_deref()
             .filter(|p| is_markdown(p))
@@ -228,9 +242,13 @@ impl Document {
                 .map_or_else(Default::default, |b| (b.code.clone(), Some(b.lang))),
             None => (source.clone(), path.as_deref().and_then(Lang::of_path)),
         };
+        let flows = Self::split_flows(&markdown, &code, lang, 0);
+        let code = flows.as_ref().map_or(code, |f| f.code(0).to_owned());
         let (chart, other, problems, theme) = parse(&code, lang);
         Self {
             path,
+            flows,
+            project: None,
             saved: source,
             source: code,
             markdown,
@@ -250,6 +268,9 @@ impl Document {
     /// The language the shown diagram is read as: its Markdown block's, or its file extension's,
     /// and otherwise detected from the source (DOT-5).
     pub fn lang(&self) -> Option<Lang> {
+        if let Some(p) = &self.project {
+            return Some(p.graphs[p.active].lang());
+        }
         match &self.markdown {
             Some(md) => md.blocks.get(md.block).map(|b| b.lang),
             None => self.path.as_deref().and_then(Lang::of_path),
@@ -419,16 +440,96 @@ impl Document {
         }
     }
 
-    /// The text a save writes: the diagram's, or the whole Markdown file's.
+    fn split_flows(
+        md: &Option<Markdown>,
+        text: &str,
+        lang: Option<Lang>,
+        active: usize,
+    ) -> Option<Flowcharts> {
+        if md.as_ref().is_some_and(|m| m.blocks.len() != 1) {
+            return None;
+        }
+        Flowcharts::detect(text, lang, active)
+    }
+
+    pub fn editor_text(&self) -> &str {
+        self.flows.as_ref().map_or(&self.source, |f| &f.text)
+    }
+
+    pub fn source_offset(&self) -> usize {
+        self.flows.as_ref().map_or(0, |f| f.start().0)
+    }
+
+    pub fn use_project(&mut self, project: Project) {
+        self.markdown = None;
+        self.flows = None;
+        self.source = project.graphs[project.active].source.clone();
+        self.project = Some(project);
+        self.reparse();
+    }
+
+    pub(crate) fn reparse(&mut self) {
+        (self.chart, self.other, self.problems, self.theme) = parse(&self.source, self.lang());
+        if let Some(p) = &self.project {
+            project::apply_folds(&p.graphs[p.active].folds, &mut self.chart);
+        }
+    }
+
+    pub fn to_project(&self) -> Project {
+        if let Some(p) = &self.project {
+            return p.clone();
+        }
+        let mut blocks = self.canvas_blocks();
+        if blocks.is_empty() {
+            blocks.push((
+                &self.source,
+                Kind::of_lang(&self.source, self.lang()).lang(),
+            ));
+        }
+        let graphs = blocks
+            .into_iter()
+            .enumerate()
+            .map(|(i, (src, lang))| project::Graph::new(i, src, lang, [i as f32 * 400., 0.]))
+            .collect();
+        Project::new(graphs, self.block_info().map_or(0, |(n, _, _)| n - 1))
+    }
+
+    pub fn canvas_blocks(&self) -> Vec<(&str, Lang)> {
+        if let Some(p) = &self.project {
+            return p
+                .graphs
+                .iter()
+                .map(|g| (g.source.as_str(), g.lang()))
+                .collect();
+        }
+        if let Some(f) = &self.flows {
+            return (0..f.len()).map(|i| (f.code(i), Lang::Mermaid)).collect();
+        }
+        self.markdown
+            .iter()
+            .flat_map(|m| m.blocks.iter().map(|b| (b.code.as_str(), b.lang)))
+            .collect()
+    }
+
+    /// Source text for ordinary files. Project saves serialize all graphs separately.
     pub fn text(&self) -> &str {
         match &self.markdown {
             Some(md) => &md.text,
-            None => &self.source,
+            None => self.editor_text(),
         }
     }
 
     /// Shows diagram block `i` of a Markdown file. Returns whether the shown block changed.
     pub fn show_block(&mut self, i: usize) -> bool {
+        if let Some(p) = &mut self.project {
+            if i >= p.graphs.len() || i == p.active {
+                return false;
+            }
+            p.active = i;
+            self.source = p.graphs[i].source.clone();
+            self.reparse();
+            return true;
+        }
         if self.package {
             // The pages of a Visio drawing.
             let Some(Diagram::Visio(v)) = &self.other else {
@@ -441,6 +542,16 @@ impl Document {
                 return false;
             };
             self.other = Some(Diagram::Visio(next));
+            return true;
+        }
+        if let Some(f) = &mut self.flows {
+            if i >= f.len() || i == f.active {
+                return false;
+            }
+            f.active = i;
+            self.source = f.code(i).to_owned();
+            (self.chart, self.other, self.problems, self.theme) =
+                parse(&self.source, Some(Lang::Mermaid));
             return true;
         }
         let Some(md) = &mut self.markdown else {
@@ -461,12 +572,19 @@ impl Document {
     /// For a Markdown file: the shown block (from 1), the number of blocks, and the shown
     /// block's first line in the file.
     pub fn block_info(&self) -> Option<(usize, usize, usize)> {
+        if let Some(p) = &self.project {
+            return Some((p.active + 1, p.graphs.len(), 1));
+        }
         if self.package {
             // For a Visio drawing: the page shown (from 1) and the page count; line 0.
             return match &self.other {
                 Some(Diagram::Visio(v)) => Some((v.page() + 1, v.page_count(), 0)),
                 _ => None,
             };
+        }
+        if let Some(f) = &self.flows {
+            let line = self.markdown.as_ref().map_or(1, |m| m.blocks[0].line);
+            return Some((f.active + 1, f.len(), line + f.start().1 - 1));
         }
         let md = self.markdown.as_ref()?;
         let block = md.blocks.get(md.block)?;
@@ -496,11 +614,10 @@ impl Document {
             return Self::read_package(path, stamp);
         }
         let (text, error) = Self::read_text(path);
-        Self {
-            read_error: error,
-            stamp,
-            ..Self::from_source(Some(path.to_owned()), text)
-        }
+        let mut doc = Self::from_source(Some(path.to_owned()), text);
+        doc.read_error = error.or(doc.read_error);
+        doc.stamp = stamp;
+        doc
     }
 
     /// A Visio `.vsdx` file read as bytes and drawn read-only; a file that cannot be read gives an
@@ -555,8 +672,14 @@ impl Document {
 
     /// Replaces the text and re-parses it, returning whether it changed.
     pub fn set_source(&mut self, source: String) -> bool {
-        if self.package || source == self.source {
+        if self.package || source == self.editor_text() {
             return false;
+        }
+        if let Some(p) = &mut self.project {
+            p.graphs[p.active].source.clone_from(&source);
+            self.source = source;
+            self.reparse();
+            return true;
         }
         if let Some(md) = &mut self.markdown {
             // The code goes back in its block; a file with no block gets one at the end, whose
@@ -573,6 +696,12 @@ impl Document {
             md.blocks = mermaid_blocks(&md.text);
             md.block = md.block.min(md.blocks.len().saturating_sub(1));
         }
+        let active = self.flows.as_ref().map_or(0, |f| f.active);
+        self.flows = Self::split_flows(&self.markdown, &source, self.lang(), active);
+        let source = self
+            .flows
+            .as_ref()
+            .map_or(source, |f| f.code(f.active).to_owned());
         // Parsed after the block is placed, so a changed info string changes the language.
         (self.chart, self.other, self.problems, self.theme) = parse(&source, self.lang());
         self.source = source;
@@ -581,6 +710,12 @@ impl Document {
 
     /// Whether the text differs from the saved text (WYSIWY-3).
     pub fn is_edited(&self) -> bool {
+        if let Some(p) = &self.project {
+            return p.graphs != p.saved_graphs;
+        }
+        if self.path.as_deref().is_some_and(is_project) {
+            return !self.source.is_empty();
+        }
         self.text() != self.saved
     }
 
@@ -619,11 +754,9 @@ impl Document {
             self.stamp = stamp;
             return Disk::Unchanged;
         }
-        let next = Self {
-            read_error: error,
-            stamp: stamp.clone(),
-            ..Self::from_source(Some(path.clone()), text)
-        };
+        let mut next = Self::from_source(Some(path.clone()), text);
+        next.read_error = error.or(next.read_error);
+        next.stamp = stamp.clone();
         if !self.is_edited() {
             log::debug!(
                 "{} changed on disk; took the new text ({} bytes){}",
@@ -663,9 +796,11 @@ impl Document {
 
     /// Becomes `next`, a new reading of the same file, still showing the same Markdown block.
     fn replace(&mut self, next: Self) {
-        let block = self.markdown.as_ref().map_or(0, |md| md.block);
+        let block = self.block_info().map_or(0, |(n, _, _)| n - 1);
         *self = next;
-        self.show_block(block);
+        if self.project.is_none() {
+            self.show_block(block);
+        }
     }
 
     /// Returns the disk state requiring confirmation when saving to this path. This never
@@ -746,18 +881,29 @@ impl Document {
     }
 
     fn save_unchecked(&mut self) -> Result<()> {
+        let encoded = match &self.project {
+            Some(p) => p.encode(),
+            None if self.path.as_deref().is_some_and(is_project) => {
+                Err(Error::new("cannot overwrite an unreadable Sirene project"))
+            }
+            None => Ok(self.text().to_owned()),
+        };
+        let text = encoded.inspect_err(|e| self.write_error = Some(e.clone()))?;
         let result = match &self.path {
-            Some(path) => write_atomic(path, self.text().as_bytes())
+            Some(path) => write_atomic(path, text.as_bytes())
                 .map_err(|e| Error::with_source(format!("cannot write {}", path.display()), e)),
             None => Err(Error::new("no file to save to")),
         };
         match &result {
-            Ok(()) => log::debug!("saved {} bytes to {}", self.text().len(), self.name()),
+            Ok(()) => log::debug!("saved {} bytes to {}", text.len(), self.name()),
             Err(e) => log::error!("save failed: {}", e.report()),
         }
         match &result {
             Ok(()) => {
-                self.saved = self.text().to_owned();
+                self.saved = text;
+                if let Some(p) = &mut self.project {
+                    p.saved_graphs.clone_from(&p.graphs);
+                }
                 self.read_error = None;
                 self.write_error = None;
                 self.disk_changed = false;
@@ -776,10 +922,21 @@ impl Document {
     }
 
     /// Saves as `path` after approving the exact disk state returned by `save_conflict`.
+    #[cfg(test)]
     pub fn save_as_confirmed(
         &mut self,
         path: PathBuf,
         approved: Option<&SaveConflict>,
+    ) -> Result<()> {
+        self.save_as_with_canvas(path, approved, None)
+    }
+
+    /// Use a canvas snapshot when the window has measured and positioned the diagrams.
+    pub fn save_as_with_canvas(
+        &mut self,
+        path: PathBuf,
+        approved: Option<&SaveConflict>,
+        canvas: Option<Project>,
     ) -> Result<()> {
         if self.package {
             let e = Error::new(PACKAGE_READ_ONLY);
@@ -790,11 +947,46 @@ impl Document {
             self.write_error = Some(e.clone());
             return Err(e);
         }
+        if is_project(&path)
+            && self.project.is_none()
+            && self
+                .path
+                .as_deref()
+                .is_some_and(|p| is_project(p) && same_path(p, &path))
+        {
+            let error = Error::new("cannot overwrite an unreadable Sirene project");
+            self.write_error = Some(error.clone());
+            return Err(error);
+        }
+        if is_project(&path) || self.project.is_some() {
+            let mut next = if is_project(&path) {
+                let mut next = self.clone();
+                next.path = Some(path);
+                next.use_project(canvas.unwrap_or_else(|| self.to_project()));
+                next
+            } else if is_markdown(&path) {
+                let mut text = String::new();
+                for (code, lang) in self.canvas_blocks() {
+                    text = append_block(&text, fence_info(code, Some(lang)), code);
+                }
+                let mut next = Self::from_source(Some(path), text);
+                if let Some(p) = &self.project {
+                    next.show_block(p.active);
+                }
+                next
+            } else {
+                Self::from_source(Some(path), self.source.clone())
+            };
+            next.save_unchecked()
+                .inspect_err(|e| self.write_error = Some(e.clone()))?;
+            *self = next;
+            return Ok(());
+        }
         let markdown = match (&self.markdown, is_markdown(&path)) {
             (Some(_), false) => None,
             (None, true) => {
                 let info = fence_info(&self.source, self.lang());
-                let text = append_block("", info, &self.source);
+                let text = append_block("", info, self.editor_text());
                 Some(Markdown {
                     blocks: mermaid_blocks(&text),
                     text,
@@ -810,6 +1002,11 @@ impl Document {
             markdown,
             ..self.clone()
         };
+        if !matches!(next.lang(), None | Some(Lang::Mermaid))
+            && let Some(flows) = next.flows.take()
+        {
+            next.source = flows.text;
+        }
         let result = next.save_unchecked();
         match &result {
             Ok(()) => {
@@ -828,6 +1025,9 @@ impl Document {
     /// Whether saving as `path` drops unsaved edits: a Markdown file's block saved as a diagram
     /// leaves the rest of the Markdown file behind.
     pub fn save_as_drops_edits(&self, path: &Path) -> bool {
+        if self.project.is_some() {
+            return !is_project(path) && self.is_edited();
+        }
         self.markdown.is_some() && !is_markdown(path) && self.is_edited()
     }
 

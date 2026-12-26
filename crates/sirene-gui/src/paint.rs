@@ -24,7 +24,7 @@ pub fn styled(font: &Font, style: TextStyle) -> Font {
     f
 }
 
-fn run(text: &str, font: &Font, color: Hsla) -> TextRun {
+pub(crate) fn run(text: &str, font: &Font, color: Hsla) -> TextRun {
     TextRun {
         len: text.len(),
         font: font.clone(),
@@ -143,7 +143,7 @@ pub fn focus_ring(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
 /// A box in scene units around everything `primitive` draws: it holds control points, arcs'
 /// whole ellipses, half the stroke width, and text up to two ems a character, so it may be
 /// larger than the drawing but not smaller. `None` when it draws nothing.
-fn extent(primitive: &Primitive) -> Option<(Pt, Pt)> {
+pub(crate) fn extent(primitive: &Primitive) -> Option<(Pt, Pt)> {
     let mut lo = Pt::new(f32::INFINITY, f32::INFINITY);
     let mut hi = Pt::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
     let mut add = |p: Pt, rx: f32, ry: f32| {

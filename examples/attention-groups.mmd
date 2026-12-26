@@ -1,0 +1,17 @@
+flowchart LR
+    A[Object Query] --> B
+    D[Depth Embedding] --> B
+    subgraph depth [Depth fusion]
+        B[Depth Cross Attention] --> C[Add & Norm]
+    end
+    C --> E
+    subgraph query [Query refinement]
+        %% sirene-offset 0 64
+        E[Self Attention] --> F[Add & Norm]
+    end
+    F --> G
+    V[Visual Embedding] --> G
+    subgraph visual [Visual fusion]
+        G[Deformable Cross Attention] --> H[Add & Norm]
+    end
+    H --> I[FFN] --> J[Updated Query]

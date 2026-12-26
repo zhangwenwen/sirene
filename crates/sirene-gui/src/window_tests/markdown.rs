@@ -277,3 +277,166 @@ fn blocks_are_named_for_their_language() {
         "```dot\ndigraph { a -> b }\n```\n"
     );
 }
+
+#[gpui::test]
+fn canvas_drag_and_edit_are_independent(cx: &mut TestAppContext) {
+    use crate::board::Board;
+    use gpui::{MouseButton, point, px};
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "canvas.md", MD);
+    let (viewer, cx) = open(cx, Document::open(&path));
+    let (header, first, zoom, pan) = viewer.read_with(cx, |v, _| {
+        assert_eq!(v.board.tiles.len(), 2);
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        let header = camera.map(v.board.tiles[1].origin) + point(px(35.), px(-15.)) * v.zoom;
+        assert_eq!(v.board_hit(header), Some((1, true)));
+        (header, v.board.tiles[0].origin, v.zoom, v.pan)
+    });
+    let delta = point(px(-20.), px(42.));
+    cx.simulate_mouse_down(header, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(header + delta, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(header + delta, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(source(&viewer, cx), "graph TD\n  X --> Y\n");
+    let moved = viewer.read_with(cx, |v, _| {
+        assert_eq!(v.board.active, 1);
+        assert_eq!((v.zoom, v.pan), (zoom, pan));
+        assert_eq!(v.board_hit(header + delta), Some((1, true)));
+        assert_eq!(v.board_hit(header), None);
+        assert_eq!(v.board.tiles[0].origin, first);
+        assert!(!v.doc.is_edited());
+        v.board.tiles[1].origin
+    });
+    cx.dispatch_action(AddNode);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(source(&viewer, cx).contains("New node"));
+    let body = viewer.read_with(cx, |v, _| {
+        assert_eq!(v.board.tiles[1].origin, moved);
+        Board::camera(v.frame(), v.zoom, v.pan).map(first) + point(px(10.), px(10.))
+    });
+    cx.simulate_click(body, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(source(&viewer, cx), "flowchart LR\n    A --> B\n");
+    cx.simulate_mouse_down(body, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(body + delta, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(body + delta, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    viewer.read_with(cx, |v, _| {
+        assert_ne!(v.board.tiles[0].origin, first);
+        assert_eq!(v.board.tiles[1].origin, moved);
+        assert_eq!(v.pan, pan);
+    });
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert_eq!(
+        on_disk(&viewer, cx),
+        MD.replace("X --> Y\n", "X --> Y\n    A[New node]\n")
+    );
+}
+
+#[gpui::test]
+fn mixed_canvas_exports_every_block(cx: &mut TestAppContext) {
+    use crate::board::Board;
+    use gpui::{point, px};
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "notes.md",
+        include_str!("../../../../examples/canvas.md"),
+    );
+    let (viewer, cx) = open(cx, Document::open(&path));
+    let (at, frame) = viewer.read_with(cx, |v, _| {
+        assert_eq!(v.board.tiles.len(), 3);
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        (
+            camera.map(v.board.tiles[1].origin) + point(px(8.), px(8.)),
+            v.frame(),
+        )
+    });
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(source(&viewer, cx).starts_with("digraph"));
+    assert_eq!(viewer.read_with(cx, |v, _| v.frame()), frame);
+    let svg = dir.path().join("all.svg");
+    let png = dir.path().join("all.png");
+    viewer.update(cx, |v, cx| {
+        assert!(!v.export_canvas_to(Format::Svg, &path, cx));
+        assert!(v.export_canvas_to(Format::Svg, &svg, cx));
+        assert!(v.export_canvas_to(Format::Png, &png, cx));
+    });
+    let content = std::fs::read_to_string(svg).unwrap();
+    for label in ["Cart", "Inventory", "Approved"] {
+        assert!(content.contains(label), "{label}");
+    }
+    assert!(std::fs::read(png).unwrap().starts_with(b"\x89PNG"));
+}
+
+const ATTENTION: &str = r#"flowchart LR
+    A[Object Query] --> B[Depth Cross Attention]
+    D[Depth Embedding] --> B
+    B --> C[Add & Norm]
+    C --> E[Self Attention]
+    E --> F[Add & Norm]
+    F --> G[Deformable Cross Attention]
+    V[Visual Embedding] --> G
+    G --> H[Add & Norm]
+    H --> I[FFN]
+    I --> J[Updated Query]"#;
+
+#[gpui::test]
+fn consecutive_flowcharts_share_the_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "attention.mmd", "");
+    let (viewer, cx) = open(cx, Document::open(&path));
+    let both = format!("{ATTENTION}\n    \n{ATTENTION}");
+    cx.update(|window, cx| {
+        viewer
+            .read(cx)
+            .source
+            .clone()
+            .update(cx, |s, cx| s.focus(window, cx));
+    });
+    cx.simulate_input(&both);
+    cx.run_until_parked();
+    assert_eq!(source(&viewer, cx), both);
+    viewer.read_with(cx, |v, _| {
+        assert_eq!(v.board.tiles.len(), 2);
+        assert_eq!(v.doc.block_info(), Some((2, 2, 13)));
+        assert_eq!(v.doc.chart.nodes.len(), 11);
+        assert_eq!(v.doc.chart.edges.len(), 10);
+        assert_eq!(v.board.tiles[0].scene, v.board.tiles[1].scene);
+    });
+    cx.dispatch_action(PreviousDiagram);
+    cx.dispatch_action(NextDiagram);
+    cx.dispatch_action(Deselect);
+    cx.dispatch_action(AddNode);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let edited = source(&viewer, cx);
+    assert!(edited.starts_with(&both), "{edited}");
+    assert_eq!(edited.matches("New node").count(), 1);
+    cx.dispatch_action(Save);
+    cx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    let mut doc = Document::open(&path);
+    assert_eq!(doc.block_info(), Some((1, 2, 1)));
+    assert_eq!(doc.source, format!("{ATTENTION}\n    \n"));
+    assert!(doc.show_block(1));
+    assert!(doc.source.contains("New node"));
+}
+
+#[test]
+fn flowchart_headers_must_be_top_level() {
+    let mut doc = Document::from_source(
+        None,
+        "flowchart LR\nA[\"first\nflowchart LR\nlast\"]\n%% graph TD\ngraph --> B\n".to_owned(),
+    );
+    assert_eq!(doc.block_info(), None);
+    doc.set_source("graph TD\r\n A --> B\r\n  flowchart LR; C --> D\r\n".into());
+    assert_eq!(doc.block_info(), Some((1, 2, 1)));
+    assert!(doc.show_block(1));
+    assert_eq!(doc.source, "  flowchart LR; C --> D\r\n");
+    doc.set_source(ATTENTION.to_owned());
+    assert_eq!(doc.block_info(), None);
+}

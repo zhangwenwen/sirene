@@ -63,7 +63,8 @@ for the details.
 
 ```
 sirene diagram.mmd           # open the editor; follows changes on disk
-sirene notes.md              # edit a Markdown file's mermaid blocks, one at a time
+sirene examples/attention.sirene  # compare architectures in a saved workspace
+sirene examples/canvas.md    # move and edit multiple diagrams on one canvas
 sirene ascii diagram.mmd     # print it as plain ASCII text
 sirene text diagram.mmd      # print it with Unicode box-drawing characters
 sirene svg diagram.mmd       # print SVG (--theme light|dark, -o FILE)

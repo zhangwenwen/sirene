@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "active": 3,
+  "view": {
+    "zoom": 0.64234596,
+    "pan": [
+      -2564.8875,
+      -321.81534
+    ]
+  },
+  "graphs": [
+    {
+      "name": "Baseline",
+      "language": "mermaid",
+      "source": "flowchart TD\n    A[Object Query] --> E[Self Attention]\n    E --> F[Add & Norm]\n    F --> G[Deformable Cross Attention]\n    V[Visual Embedding] --> G\n    G --> H[Add & Norm]\n    H --> I[FFN]\n    I --> J[Updated Query]\n",
+      "position": [
+        0.0,
+        156.0
+      ]
+    },
+    {
+      "name": "Depth Cross Attention",
+      "language": "mermaid",
+      "source": "flowchart TD\n    A[Backbone] --> B[Depth Features]\n    A --> C[Visual Encoder]\n\n    B --> D[Relative Depth Map]\n    B --> E[Scale Distribution]\n    B --> F[Depth Encoder]\n\n    D --> G[Metric Depth Distribution]\n    E --> G\n\n    G --> H[Metric Depth PE]\n    F --> I[Add]\n    H --> I\n\n    I --> J[Transformer Decoder]\n    C --> J\n\n    J --> K[Object Queries]\n    K --> L[Region Attention]\n    D --> L\n\n    L --> M[Surface Metric Depth]\n    E --> M\n\n    M --> N[Center Depth Distribution]\n    K -->|Offset| N\n\n    N --> O[Expected Depth]\n    K --> P[Regression Depth]\n    K --> Q[Geometry Depth]\n\n    O --> R[Average Fusion]\n    P --> R\n    Q --> R\n\n    R --> S[Final Depth]\n    \n    \n    \n    ",
+      "position": [
+        429.55353,
+        -0.44645798
+      ]
+    },
+    {
+      "name": "Diagram 3",
+      "language": "mermaid",
+      "source": "flowchart TD\n    A[Backbone Features] --> B[Multi-scale Fusion]\n    B --> C[Depth Features]\n\n    C --> D[Conv 1×1]\n    D --> E[Exp]\n    E --> F[Relative Depth Map]\n\n    C --> G[Scale Query Head]\n    F --> G\n    G --> H[Scale Distribution]\n    H --> I[Scale Expectation]\n\n    F --> J[Multiply]\n    I --> J\n\n    J --> K[Metric Depth Map]",
+      "position": [
+        3066.0,
+        0.0
+      ]
+    },
+    {
+      "name": "Diagram 4",
+      "language": "mermaid",
+      "source": "\n\nflowchart TD\n    A[Image] --> B[ResNet50]\n    B --> C[Visual Encoder]\n    B --> D[Depth Predictor]\n\n    D --> E[Relative Depth Head]\n    D --> F[Scale Distribution Head]\n\n    E --> G[Relative Depth Map]\n    F --> H[Scale Distribution]\n\n    G --> I[Coarse Metric Depth Map]\n    H --> I\n\n    D --> J[Depth Encoder]\n    I --> K[Metric Depth PE]\n    J --> L[Depth Embedding]\n    K --> L\n\n    C --> M[Transformer Decoder]\n    L --> M\n\n    M --> N[Object Query]\n    N --> O[Depth Regression Head]\n    N --> P[Classification Head]\n    N --> Q[Box Head]\n    N --> R[Dimension Head]\n    N --> S[Orientation Head]\n\n    O --> T[Final Center Depth]\n\n    U[DA-V2] -.监督.-> E\n    V[GT Scale Distribution] -.监督.-> F\n    W[GT Center Depth] -.监督.-> O",
+      "position": [
+        3577.0,
+        0.0
+      ]
+    }
+  ]
+}

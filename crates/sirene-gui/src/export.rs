@@ -76,6 +76,16 @@ fn export_file(
     font: Option<&str>,
     path: &Path,
 ) -> Result<()> {
+    write_export(doc, path, || {
+        format.render_with_font(doc, theme, Quality::Fine, font)
+    })
+}
+
+fn write_export(
+    doc: &Document,
+    path: &Path,
+    render: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<()> {
     if doc
         .path
         .as_deref()
@@ -86,7 +96,7 @@ fn export_file(
             path.display()
         )));
     }
-    let bytes = format.render_with_font(doc, theme, Quality::Fine, font)?;
+    let bytes = render()?;
     crate::document::write_atomic(path, &bytes)
         .map_err(|e| Error::with_source(format!("cannot write {}", path.display()), e))
 }
@@ -119,6 +129,68 @@ impl Viewer {
             self.diagram_font.family.as_deref(),
             path,
         );
+        self.finish_export(written, path, cx)
+    }
+
+    pub(crate) fn export_canvas_to(
+        &mut self,
+        format: Format,
+        path: &Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let written = write_export(&self.doc, path, || {
+            if !self.board.enabled() {
+                return Err(Error::new("no canvas to export"));
+            }
+            let scene = self.board.composite(&self.theme());
+            self.render_part(format, &scene)
+        });
+        self.finish_export(written, path, cx)
+    }
+
+    fn render_part(&self, format: Format, scene: &scene::Scene) -> Result<Vec<u8>> {
+        let font = self
+            .diagram_font
+            .family
+            .as_deref()
+            .map(Font::load)
+            .transpose()?;
+        match format {
+            Format::Svg => Ok(match font {
+                Some(f) => scene::svg::write_with_font(scene, f.family()),
+                None => scene::svg::write(scene),
+            }
+            .into_bytes()),
+            Format::Png => {
+                let quality = Quality::Fine;
+                let options = png::Options {
+                    quality,
+                    scale: png::fit(scene, quality.scale()),
+                };
+                match font {
+                    Some(f) => png::write_with_font(scene, options, &f),
+                    None => png::write(scene, options),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn export_selection(
+        &mut self,
+        format: Format,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(part) = self.selection_scene(w) else {
+            self.notice = Some("Select visible nodes or a subgraph".into());
+            cx.notify();
+            return;
+        };
+        self.choose_export(format, false, Some(part), w, cx)
+            .detach();
+    }
+
+    fn finish_export(&mut self, written: Result<()>, path: &Path, cx: &mut Context<Self>) -> bool {
         let ok = written.is_ok();
         self.notice = Some(match written {
             Ok(()) => {
@@ -142,8 +214,43 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Option<PathBuf>> {
+        self.export_dialog(format, false, window, cx)
+    }
+
+    pub(crate) fn export_dialog(
+        &mut self,
+        format: Format,
+        canvas: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<PathBuf>> {
+        self.choose_export(format, canvas, None, window, cx)
+    }
+
+    fn choose_export(
+        &mut self,
+        format: Format,
+        canvas: bool,
+        part: Option<scene::Scene>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<PathBuf>> {
+        let name = if part.is_some() {
+            format!("selection.{}", format.extension())
+        } else if canvas {
+            let stem = self
+                .doc
+                .path
+                .as_deref()
+                .and_then(Path::file_stem)
+                .and_then(|s| s.to_str())
+                .unwrap_or("diagram");
+            format!("{stem}-canvas.{}", format.extension())
+        } else {
+            self.export_name(format)
+        };
         let dir = crate::dialog_dir(self.doc.path.as_deref());
-        let chosen = cx.prompt_for_new_path(&dir, Some(&self.export_name(format)));
+        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let path = match crate::dialog_result(chosen.await, "export dialog failed") {
                 Ok(Some(path)) => path,
@@ -156,9 +263,19 @@ impl Viewer {
                     return None;
                 }
             };
-            this.update(cx, |v, cx| v.export_to(format, &path, cx).then_some(path))
-                .ok()
-                .flatten()
+            this.update(cx, |v, cx| {
+                if let Some(scene) = part {
+                    let written = write_export(&v.doc, &path, || v.render_part(format, &scene));
+                    v.finish_export(written, &path, cx)
+                } else if canvas {
+                    v.export_canvas_to(format, &path, cx)
+                } else {
+                    v.export_to(format, &path, cx)
+                }
+                .then_some(path)
+            })
+            .ok()
+            .flatten()
         })
     }
 

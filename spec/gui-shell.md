@@ -20,7 +20,9 @@ placed in a frame 16px in from each edge of the drawing area, and below the shap
 is shown (WYSIWY-15): centered when it fits, and at the frame's top left when it does not. Fit
 Window and the fit on opening (GUISHE-8) fit the frame. The window's own lines (pane and bar
 borders) are in the GPUI Kit theme's border color. Scrolling pans; scrolling with the secondary
-modifier zooms. Zoom is clamped to 10%-800%. The window title is the file name, or `Untitled`.
+modifier zooms. Native pinch events over the drawing multiply zoom by one plus the gesture
+delta and preserve the scene point under the pointer in single diagrams and shared canvases.
+Zoom is clamped to 10%-800%. The window title is the file name, or `Untitled`.
 Tests: `the_bar_is_for_flowcharts` in `crates/sirene-gui/src/window_tests/shape_bar.rs`.
 
 ## GUISHE-3 Documents and reload
@@ -50,6 +52,8 @@ ems a character of text) lies wholly outside the drawing area is skipped.
 | New | secondary-n | open a new document (WYSIWY-7) |
 | Open | secondary-o | choose files; an unedited Untitled window shows the first, others open new windows |
 | Save | secondary-s | save (WYSIWY-4) |
+| ToggleProject | secondary-b | toggle the project sidebar (WYSIWY-20) |
+| SaveProjectAs | secondary-shift-p | save the canvas to a .sirene project (WYSIWY-20) |
 | SaveAs | secondary-shift-s | save to a chosen path (WYSIWY-4) |
 | CloseWindow | secondary-w | close the window (WYSIWY-6) |
 | Quit | secondary-q | quit (WYSIWY-6) |
@@ -209,3 +213,55 @@ license, and the repository URL, and an OK button. On macOS it then has Hide sir
 browser: sirene Documentation (`https://jaemk.github.io/sirene/`), Keys (its
 `guide/keys.html`), and Report an Issue (`https://github.com/jaemk/sirene/issues`). Tests:
 `about_and_help` in `crates/sirene-gui/src/window_tests/shell.rs`.
+
+### Project architecture inspection
+
+The explorer lets a user fold individual Mermaid flowchart groups, including nested
+groups. Project graphs may store a map of subgraph IDs to collapsed flags in
+`folds`. These override source metadata for display without rewriting source.
+Trace follows directed visible connections upstream or downstream from selected
+nodes, stopping at visited nodes. Diff pins a project diagram and compares the
+active diagram against it, independent of layout and folding. Match unique
+normalized labels and disambiguate repeats by directed neighbors. Mark unresolved
+matches separately. Compare directed links with labels and multiplicity.
+Trace and Diff are mutually exclusive, transient canvas overlays.
+
+### Explorer context menus
+
+Right-clicking a project root, Diagrams header or empty list area offers project
+actions. Diagram row commands target the original project index, including when
+filtered. Dismissing the menu leaves the active diagram unchanged. Delete uses
+the existing confirmation and is unavailable for the only diagram. Outline
+menus act on the clicked node or group. Inline name inputs keep their text menu.
+
+### One-click layout
+
+Arrange All Diagrams packs the whole board in source order using the sizes of
+the rendered diagrams including title bars. Choose the row length that best
+fits the viewport, center shorter rows, and fit the result. The active diagram,
+folds, names and source must not change. Store positions in projects. On other
+boards positions are window-local. Drawing undo/redo restores positions and
+camera together. Fit alone still only changes the camera.
+
+### Full-screen canvas
+
+The status bar, View menu and secondary-shift-f toggle a canvas-only view.
+Request native fullscreen only if the window is not already fullscreen.
+Hide editor panels, bars and the minimap without changing settings. Keep the
+drawing interactive. Escape after editing or dragging, the exit button or the
+same shortcut restores the editor and its camera. Preserve an existing native
+fullscreen session and respond to the system leaving fullscreen.
+
+### Canvas tools
+
+Double-click an expanded cluster title for an isolated view with a camera
+stack. Breadcrumbs and Escape return to earlier views. Shift-drag from empty
+space selects enclosed nodes of the active flowchart. Option-drag translates
+selected nodes together, with screen-space alignment guides. Alignment and
+equal spacing each create a single undoable source change.
+
+Canvas tools offer three camera slots per diagram, optional low-zoom cluster
+folding, linked selection across diagrams on the shared camera, and single-line
+node notes. Projects store slots and notes separately from Mermaid. Selection
+export includes only selected nodes, their internal links, selected cluster
+contents and attached notes. View overlays never change graph topology.

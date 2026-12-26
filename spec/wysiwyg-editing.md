@@ -108,8 +108,11 @@ it touches, including comments and formatting, is kept byte for byte. Tests:
 ## WYSIWY-9 Selection
 
 Clicking a node or an edge (or its label) on the drawing selects it; shift-click adds it to the
-selection or removes it. Clicking empty space or a subgraph clears the selection, as does
-Deselect (escape). Selected items are outlined in the theme's accent color. Selecting one item
+selection or removes it. Clicking the title, frame or empty interior of an editable flowchart subgraph
+selects the group. Dragging it previews a translation of all descendants and commits one
+undoable offset comment on release. Escape cancels the preview. Clicking empty canvas clears
+the selection, as does Deselect (escape). On the shared canvas, dragging a diagram’s blank
+background moves that diagram. Dragging between diagrams pans the canvas. Selected items are outlined in the theme's accent color. Selecting one item
 selects its source in the pane (a node's first mention, an edge's stroke and label) without
 taking focus. Nodes stay selected by id and edges by index while the document changes, as long
 as they exist. Clicking the drawing gives it focus.
@@ -276,10 +279,39 @@ bar, the status bar shows `Can't ACTION: REASON` until the document changes. The
 
 Tests: `crates/sirene-gui/src/window_tests/refusals.rs`.
 
-## WYSIWY-20 Markdown files
+## WYSIWY-20 Multiple diagrams
 
-A `.md` or `.markdown` file opens as its diagram blocks (MARKDO-1), one at a time. The source pane
-shows the shown block's code, and the drawing draws it; every edit to it, from the pane or the
+In an untitled or Mermaid document or a single Mermaid fence, consecutive top-level
+flowchart headers with directions on new lines share the canvas. The source pane retains
+the full text. Drawing selections, diagnostics and edits use the active chart's byte offset.
+Switching charts moves the cursor without replacing the buffer.
+
+### Sirene projects
+
+The GUI reads and writes UTF-8 JSON in `.sirene` files. Version 1 stores an ordered, nonempty
+`graphs` array. Each graph has a single-line `name`, a `language` (`mermaid`, `dot`, `plantuml`
+or `latex`), a `source` string and a `position` pair in canvas units at the diagram body origin.
+`active` is a zero-based index, defaulting to zero. An optional `view` stores `zoom` and a
+two-element `pan` in screen pixels relative to the frame center. Without it the editor fits
+the canvas. Invalid or unsupported projects surface a read error.
+
+The Explorer sidebar opens by default for projects. Its selection follows the canvas.
+Filtering by name or language preserves original diagram indices. The project tree and the
+active graph’s node outline collapse independently. Selecting an outline entry reveals the
+node and selects its source. Diagram names are edited in place.
+Selecting a row centers that diagram, preserving zoom. New adds a Mermaid flowchart.
+Deletion requires confirmation and keeps at least one diagram. Outside a project the
+panel provides recent projects and Save Project As.
+
+Save Project As copies all diagrams into one file. Each graph has its own source buffer.
+Duplicate places an independent copy on the right. Dragging a header, renaming, duplicating
+and changing source mark the document edited. Camera and selection changes persist on an
+explicit save. Tests live in `crates/sirene-gui/src/window_tests/project.rs`.
+
+### Markdown files
+
+A `.md` or `.markdown` file opens as its diagram blocks (MARKDO-1). The source pane
+shows the active block’s code. Every edit to it, from the pane or the
 drawing, goes back into that block (MARKDO-3), so the rest of the file is never changed. The
 document is edited while the whole file differs from the text last read or saved; Save writes
 the whole file, and disk changes and Reload work on the whole file, keeping the block shown.
@@ -287,7 +319,11 @@ the whole file, and disk changes and Reload work on the whole file, keeping the 
 - The status bar has previous and next buttons around `Diagram N of M (line L)`, L being the
   block's first code line. View > Next Diagram (secondary-shift-]) and Previous Diagram
   (secondary-shift-[) do the same, wrapping around. Showing another block clears the selection
-  and the drawing's undo history, and fits the drawing.
+  and the drawing's undo history. The switcher centers the chosen block at the current zoom.
+- Two or more blocks share a canvas. Clicking a diagram activates it without moving the camera.
+  Dragging its header moves only that diagram. Positions are local to the window and reset
+  when the block count changes. Fit Window fits the canvas. The status bar exports the whole
+  canvas as SVG or PNG without the editor controls. File menu exports use the active block.
 - A file with no diagram blocks shows an empty source and says so in the status bar; the first
   edit adds a block at the end of the file (MARKDO-4), named `dot`, `plantuml`, or `mermaid` for
   the language its code is detected as. The name is detected again on each later edit, so it
@@ -591,3 +627,33 @@ a sequence diagram).
 
 Tests: `crates/sirene-gui/src/window_tests/drawing.rs`, `crates/sirene-gui/src/window_tests/refusals.rs`,
 `crates/sirene-core/src/plantuml/edit.rs`.
+
+### Canvas folds
+
+The active Mermaid flowchart shows an editor-only minus or plus control at the
+upper right of each visible group. Click it to toggle. Double-click a folded body to expand it
+or an expanded title to focus its contents. Double-clicking ordinary empty space still adds a
+node. Preserve the control's screen position through relayout. Editor controls
+are excluded from exports. Project folds share the Outline setting. Other
+documents keep per-block folds in the window only.
+
+### Architecture editing and navigation
+
+- Outline follows subgraph membership, with controls to fold or expand every level.
+- Trace dims unrelated elements. Path uses the first and second selected nodes
+  as source and target and intersects forward and backward reachability.
+- Alt/Option-drag moves a node. Normal drag still connects. A Mermaid comment
+  `%% sirene-node ID X Y` records displacement in scene units. Reconnect incident
+  links and enlarge enclosing groups. Escape cancels and Undo restores the edit.
+- The drawing menu copies a group or selected nodes and internal edges within the
+  window. Paste assigns fresh IDs and inserts the fragment as one source edit.
+- A group can be pinned for comparison against another group. Match inside each
+  scope only. Provide a side-by-side alignment action for comparison.
+- An interactive board overview shows diagram extents and the viewport. Jump or
+  drag to navigate. Editor overlays do not appear in exports.
+
+Layout Subgraphs operates on the active Mermaid flowchart only. Clear manual
+node and subgraph displacements and use the automatic graph layout for connected
+content. When the flowchart consists of independent outer groups, pack them
+using their rendered dimensions. Keep nested membership, edges, ordinary
+comments and fold state. Apply layout hints as a single undoable source edit.

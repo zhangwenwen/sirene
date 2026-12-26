@@ -11,6 +11,7 @@ mod fonts;
 mod layout_hints;
 mod markdown;
 mod navigation;
+mod project;
 mod refusals;
 mod settings;
 mod shape_bar;
