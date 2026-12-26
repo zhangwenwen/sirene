@@ -122,6 +122,7 @@ impl Viewer {
         if let Some(cache) = &self.inspection.cache
             && cache.source.ptr_eq(&source)
             && cache.board.active == self.board.active
+            && cache.board.style == self.board.style
             && cache.direction == self.inspection.direction
             && cache.selection == self.selection
         {

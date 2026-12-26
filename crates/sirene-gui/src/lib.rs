@@ -24,6 +24,7 @@ mod highlight;
 mod menu;
 mod navigation;
 mod paint;
+mod preferences;
 mod project;
 mod refusal;
 mod sequence;
@@ -38,8 +39,9 @@ use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
 use gpui::{
-    AnyWindowHandle, App, Bounds, Entity, KeyBinding, Menu, MenuItem, PathPromptOptions, QuitMode,
-    Task, TitlebarOptions, Window, WindowBounds, WindowOptions, prelude::*, px, size,
+    AnyWindowHandle, App, Bounds, Entity, KeyBinding, Menu, MenuItem, PathPromptOptions,
+    PromptLevel, QuitMode, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, prelude::*,
+    px, size,
 };
 
 use document::Document;
@@ -49,6 +51,17 @@ use settings::{Appearance, Settings};
 use sirene_core::flowchart::{Arrow, Direction, Shape, Stroke};
 use starters::{Creation, Entry};
 use viewer::Viewer;
+
+/// Shows the About dialog over `window`.
+pub(crate) fn show_about(window: &mut Window, cx: &mut App) {
+    let (title, detail) = about();
+    let answer = window.prompt(PromptLevel::Info, &title, Some(&detail), &["OK"], cx);
+    // The only answer is OK.
+    cx.spawn(async move |_| {
+        let _ = answer.await;
+    })
+    .detach();
+}
 
 /// Turns a platform dialog's nested result into an explicit cancel, choice, or error.
 pub(crate) fn dialog_result<T>(
@@ -116,6 +129,7 @@ mod action {
             SaveProjectAs,
             SaveFolder,
             NewCard,
+            OpenSettings,
             ImportFiles,
             RenameDiagram,
             DuplicateDiagram,
@@ -211,6 +225,7 @@ use action::*;
 /// The documentation, its list of keys, and the issue tracker (GUISHE-15).
 pub(crate) const DOCS_URL: &str = "https://jaemk.github.io/sirene/";
 pub(crate) const KEYS_URL: &str = "https://jaemk.github.io/sirene/guide/keys.html";
+pub(crate) const SETTINGS_URL: &str = "https://jaemk.github.io/sirene/guide/settings.html";
 pub(crate) const ISSUES_URL: &str = "https://github.com/jaemk/sirene/issues";
 
 /// The About dialog's title and text (GUISHE-15).
@@ -404,6 +419,8 @@ pub(crate) fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("0"), ActualSize, None),
         KeyBinding::new(secondary!("9"), FitWindow, None),
         KeyBinding::new(secondary!("r"), Reload, None),
+        KeyBinding::new(secondary!(","), OpenSettings, None),
+        KeyBinding::new("escape", CloseWindow, Some("Preferences")),
         KeyBinding::new(secondary!("n"), New, None),
         KeyBinding::new(secondary!("alt-shift-n"), NewWorkspace, None),
         KeyBinding::new(secondary!("alt-n"), NewProject, None),
@@ -496,6 +513,7 @@ pub(crate) fn menus(recent: &[PathBuf]) -> Vec<Menu> {
     recent.push(MenuItem::action("Clear Recent", ClearRecent));
     let mut app = vec![
         MenuItem::action("About sirene", About),
+        MenuItem::action("Settings...", OpenSettings),
         MenuItem::separator(),
     ];
     if cfg!(target_os = "macos") {
@@ -640,6 +658,8 @@ pub(crate) fn init(cx: &mut App) {
         })
         .detach();
     });
+    cx.on_action(|_: &OpenSettings, cx| cx.defer(preferences::open));
+    preferences::close_with_last_viewer(cx);
     cx.on_action(|a: &NewDiagram, cx| {
         open_or_report(Document::starting(a.source), cx);
     });
@@ -651,7 +671,8 @@ pub(crate) fn init(cx: &mut App) {
     cx.on_action(|_: &Open, cx| prompt_open(cx));
     cx.on_action(|a: &OpenRecent, cx| open_paths(std::slice::from_ref(&a.path), cx));
     cx.on_action(|_: &ClearRecent, cx| {
-        settings::update(cx, |s| s.recent.clear());
+        settings::remember(cx, |s| s.recent.clear());
+        settings::save(cx);
         refresh_menus(cx);
     });
     cx.on_action(|_: &AppearanceSystem, cx| set_appearance(Appearance::System, cx));
@@ -672,7 +693,7 @@ pub(crate) const IN_WINDOW_MENUS: bool = !cfg!(target_os = "macos");
 /// Sets the menus from the current settings, for the platform and for menu bars drawn in
 /// windows.
 pub(crate) fn refresh_menus(cx: &mut App) {
-    let recent = settings::get(cx).recent.clone();
+    let recent = settings::state(cx).recent.clone();
     gpui::component::GlobalState::init(cx);
     gpui::component::GlobalState::global_mut(cx)
         .set_app_menus(menus(&recent).into_iter().map(Menu::owned).collect());
@@ -686,7 +707,7 @@ fn set_appearance(appearance: Appearance, cx: &mut App) {
 
 /// Puts `path` first in File > Open Recent.
 pub(crate) fn note_recent(path: &Path, cx: &mut App) {
-    settings::update(cx, |s| s.add_recent(path));
+    settings::add_recent(path, cx);
     refresh_menus(cx);
 }
 
@@ -696,7 +717,7 @@ pub(crate) fn open_window(
     cx: &mut App,
 ) -> anyhow::Result<(AnyWindowHandle, Entity<Viewer>)> {
     let doc = doc.into();
-    let want = settings::get(cx).window.unwrap_or((1200.0, 760.0));
+    let want = settings::state(cx).window.unwrap_or((1200.0, 760.0));
     let (w, h) = settings::fit_window(want, screen(cx));
     let size = size(px(w), px(h));
     let bounds = cascade(size, cx).unwrap_or_else(|| Bounds::centered(None, size, cx));
@@ -792,11 +813,12 @@ fn choose_project_location(
 /// Start independently of the visible document, even when all windows are closed.
 fn prompt_create(folder: bool, cx: &mut App) {
     let owner = cx.active_window();
+    let starter = settings::config(cx).project_start;
     let chosen = choose_project_location(folder, cx);
     cx.spawn(async move |cx| {
         let result = dialog_result(chosen.await, "choose project location").and_then(|choice| {
             choice
-                .map(|path| workspace::create(path, folder))
+                .map(|path| workspace::create_with(path, folder, starter))
                 .transpose()
         });
         cx.update(|cx| match result {
@@ -1015,6 +1037,20 @@ fn bytes_path(bytes: Vec<u8>) -> Option<PathBuf> {
     String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
+/// An explicit file always takes precedence. Keep the welcome screen if
+/// none of the recent project files can be read.
+fn startup_project(cx: &App) -> Option<Document> {
+    if !settings::config(cx).restore_project {
+        return None;
+    }
+    settings::state(cx)
+        .recent
+        .iter()
+        .filter(|p| project::is_project(p) && p.is_file())
+        .map(|p| Document::open(p))
+        .find(|doc| doc.project.is_some() && doc.read_error.is_none())
+}
+
 /// Runs the app, opening a window per path, or the welcome screen when there are none
 /// (GUISHE-1). Files the platform asks to open, e.g. from Finder, open in new windows.
 pub fn run(paths: Vec<PathBuf>) {
@@ -1027,13 +1063,14 @@ pub fn run(paths: Vec<PathBuf>) {
         let _ = tx.unbounded_send(urls);
     });
     app.run(move |cx| {
-        if let Some(file) = settings::default_file() {
+        if let Some(file) = settings::Files::find() {
             cx.set_global(Settings::load(file));
         }
         init(cx);
+        settings::watch(cx);
         log::debug!("app started; opening {paths:?}");
         if paths.is_empty() {
-            open_or_report(None, cx);
+            open_or_report(startup_project(cx), cx);
         } else {
             open_paths(&paths, cx);
         }
@@ -1170,11 +1207,11 @@ mod tests {
         let mac = if cfg!(target_os = "macos") { 3 } else { 0 };
         let templates =
             starters::MERMAID.len() + starters::MORE_MERMAID.len() + starters::PLANTUML.len() + 1;
-        assert_eq!(all(&[]).len(), 69 + mac + templates);
+        assert_eq!(all(&[]).len(), 70 + mac + templates);
         let recent = [PathBuf::from("/a.mmd"), PathBuf::from("/b/c.mmd")];
         let names = all(&recent);
-        assert_eq!(names.len(), 71 + mac + templates);
+        assert_eq!(names.len(), 72 + mac + templates);
         assert!(names.contains(&"/b/c.mmd".to_owned()));
-        assert_eq!(key_bindings().len(), 49 + mac / 3 * 2);
+        assert_eq!(key_bindings().len(), 51 + mac / 3 * 2);
     }
 }

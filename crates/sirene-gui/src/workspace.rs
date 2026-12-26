@@ -16,9 +16,18 @@ fn io(e: std::io::Error) -> Error {
 }
 
 /// Create a fresh project. Neither variant replaces existing content.
-pub(crate) fn create(mut path: PathBuf, folder: bool) -> Result<PathBuf> {
+#[cfg(test)]
+pub(crate) fn create(path: PathBuf, folder: bool) -> Result<PathBuf> {
+    create_with(path, folder, crate::settings::ProjectStart::Flowchart)
+}
+
+pub(crate) fn create_with(
+    mut path: PathBuf,
+    folder: bool,
+    start: crate::settings::ProjectStart,
+) -> Result<PathBuf> {
     use std::io::Write;
-    let mut project = crate::document::Document::untitled().to_project();
+    let mut project = crate::document::Document::starting(start.source()).to_project();
     if folder {
         return project.create_folder(&path);
     }
@@ -367,8 +376,22 @@ impl Project {
 
 use sirene_core::scene::{Element, Owner, Primitive, Pt, Scene, TextMetrics, TextStyle, Theme};
 impl Graph {
-    pub fn preview(&self, metrics: &impl TextMetrics, t: &Theme) -> Scene {
-        let width = self.width.unwrap_or(320) as f32;
+    pub(crate) fn display_width(&self, config: &crate::settings::Config) -> u16 {
+        self.width.unwrap_or(if self.photo() {
+            320
+        } else {
+            config.note_width as u16
+        })
+    }
+
+    pub fn preview(
+        &self,
+        metrics: &impl TextMetrics,
+        t: &Theme,
+        config: &crate::settings::Config,
+    ) -> Scene {
+        let width = self.display_width(config) as f32;
+        let body_size = config.note_font.size.unwrap_or(15.);
         let mut scene = Scene::new(width, 12., t.node_fill, Vec::new());
         if self.collapsed {
             return scene;
@@ -385,7 +408,9 @@ impl Graph {
             &self.source
         };
         let mut widths = std::collections::HashMap::new();
-        'lines: for raw in body.lines() {
+        let mut lines = body.lines();
+        let mut math_budget = 32;
+        'lines: while let Some(raw) = lines.next() {
             if y > 4800. {
                 break;
             }
@@ -393,14 +418,34 @@ impl Graph {
                 code = !code;
                 continue;
             }
+            if !code
+                && config.note_math
+                && math_budget > 0
+                && let Some((formula, inline, rest)) = note_formula(raw, lines.clone())
+            {
+                math_budget -= 1;
+                let lowered = sirene_core::diagram::lower_formula(&formula, inline);
+                let mut theme = t.with_font_size(body_size);
+                theme.background = t.node_fill;
+                if lowered.diagnostics.is_empty()
+                    && let Ok(eq) = lowered.scene(metrics, &theme)
+                    && eq.width <= width - 16.
+                    && eq.height < 1024.
+                {
+                    scene.append_at(&eq, Pt::new((width - eq.width) / 2., y));
+                    y += eq.height + 7.;
+                    lines = rest;
+                    continue;
+                }
+            }
             let heading =
                 !code && raw.trim_start_matches('#').starts_with(' ') && raw.starts_with('#');
             let size = if heading {
-                19.
+                body_size + 4.
             } else if code {
-                13.
+                (body_size - 2.).max(6.)
             } else {
-                15.
+                body_size
             };
             let style = if heading || raw.starts_with("**") {
                 TextStyle::BOLD
@@ -487,4 +532,34 @@ impl Graph {
             image::Frame::new(data),
         ])))
     }
+}
+
+/// Only consume a display block once it can be rendered. Incomplete or
+/// oversized formulas remain editable as text while the user is typing.
+fn note_formula<'a>(
+    raw: &str,
+    mut lines: std::str::Lines<'a>,
+) -> Option<(String, bool, std::str::Lines<'a>)> {
+    let raw = raw.trim();
+    if raw.len() > 4096 || !raw.starts_with('$') {
+        return None;
+    }
+    if raw == "$$" {
+        let mut text = String::new();
+        for _ in 0..64 {
+            let next = lines.next()?;
+            if next.trim() == "$$" {
+                return (!text.trim().is_empty()).then_some((text, false, lines));
+            }
+            if next.starts_with("```") || text.len() + next.len() > 4096 {
+                return None;
+            }
+            text.push_str(next);
+            text.push('\n');
+        }
+        return None;
+    }
+    let delimiter = if raw.starts_with("$$") { "$$" } else { "$" };
+    let text = raw.strip_prefix(delimiter)?.strip_suffix(delimiter)?.trim();
+    (!text.is_empty()).then(|| (text.to_owned(), delimiter == "$", lines))
 }

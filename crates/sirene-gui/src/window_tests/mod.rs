@@ -11,6 +11,7 @@ mod fonts;
 mod layout_hints;
 mod markdown;
 mod navigation;
+mod preferences;
 mod project;
 mod refusals;
 mod settings;

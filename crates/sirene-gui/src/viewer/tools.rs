@@ -164,12 +164,20 @@ impl Viewer {
         if ids.is_empty() {
             return None;
         }
-        let mut part = (*self.scene(w)).clone();
-        self.isolate(&mut part, &ids);
         let metrics = Metrics {
             window: w,
             font: self.drawing_font(w),
         };
+        let theme = self.export_theme();
+        let mut part = if theme.background == self.theme().background {
+            (*self.scene(w)).clone()
+        } else {
+            self.doc.scene(&metrics, &theme).ok()?
+        };
+        if self.config.export_background == settings::ExportBackground::Transparent {
+            part.background = part.background.with_alpha(0);
+        }
+        self.isolate(&mut part, &ids);
         if let Some(notes) = self.note_overlay(&part) {
             part.elements.extend(notes.elements);
         }

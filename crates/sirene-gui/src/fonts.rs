@@ -39,14 +39,14 @@ impl Target {
         }
     }
 
-    pub fn choice(self, settings: &Settings) -> &FontChoice {
+    pub fn choice(self, settings: &settings::Config) -> &FontChoice {
         match self {
             Target::Editor => &settings.editor_font,
             Target::Diagram => &settings.diagram_font,
         }
     }
 
-    fn choice_mut(self, settings: &mut Settings) -> &mut FontChoice {
+    fn choice_mut(self, settings: &mut settings::Config) -> &mut FontChoice {
         match self {
             Target::Editor => &mut settings.editor_font,
             Target::Diagram => &mut settings.diagram_font,
@@ -77,7 +77,7 @@ impl FontPanel {
         let families: Vec<_> = TARGETS
             .into_iter()
             .map(|target| {
-                let chosen = target.choice(settings::get(cx)).family.as_deref();
+                let chosen = target.choice(settings::config(cx)).family.as_deref();
                 let row = chosen.map_or(Some(0), |f| names.iter().position(|n| n == f));
                 let state = cx.new(|cx| {
                     SelectState::new(
@@ -106,7 +106,7 @@ impl FontPanel {
         subscriptions.push(
             cx.observe_global_in::<Settings>(window, |panel, window, cx| {
                 for (target, state) in TARGETS.into_iter().zip(&panel.families) {
-                    let family = target.choice(settings::get(cx)).family.clone();
+                    let family = target.choice(settings::config(cx)).family.clone();
                     let name = SharedString::from(family.unwrap_or_else(|| DEFAULT.to_owned()));
                     if state.read(cx).selected_value() != Some(&name) {
                         state.update(cx, |s, cx| s.set_selected_value(&name, window, cx));
@@ -122,7 +122,7 @@ impl FontPanel {
     }
 
     fn size_row(&self, target: Target, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let size = target.choice(settings::get(cx)).size;
+        let size = target.choice(settings::config(cx)).size;
         let default = match target {
             Target::Editor => f32::from(cx.theme().mono_font_size),
             Target::Diagram => Theme::LIGHT.font_size,

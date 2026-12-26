@@ -10,6 +10,7 @@ use sirene_core::scene::png::{self, FontMetrics, Quality};
 use sirene_core::scene::{self, Approx, Theme};
 
 use crate::document::Document;
+use crate::settings::{ExportBackground, ExportTheme};
 use crate::viewer::Viewer;
 use crate::{CopyImage, ExportPng, ExportSvg};
 
@@ -32,7 +33,8 @@ impl Format {
     /// for PNG.
     #[cfg(test)]
     pub fn render(self, doc: &Document, theme: &Theme, quality: Quality) -> Result<Vec<u8>> {
-        let (bytes, _) = self.render_with_font(doc, theme, quality, None)?;
+        let (bytes, _) =
+            self.render_with_font(doc, theme, quality, None, ExportBackground::Theme)?;
         Ok(bytes)
     }
 
@@ -44,9 +46,16 @@ impl Format {
         theme: &Theme,
         quality: Quality,
         font: Option<&str>,
+        background: ExportBackground,
     ) -> Result<(Vec<u8>, Vec<char>)> {
+        let page = |mut scene: scene::Scene| {
+            if background == ExportBackground::Transparent {
+                scene.background = scene.background.with_alpha(0);
+            }
+            scene
+        };
         if let Some(font) = font.map(Font::load).transpose()? {
-            let scene = doc.scene(&font, theme)?;
+            let scene = page(doc.scene(&font, theme)?);
             return match self {
                 Format::Png => {
                     let options =
@@ -62,14 +71,14 @@ impl Format {
         }
         match self {
             Format::Png => {
-                let scene = doc.scene(&FontMetrics, theme)?;
+                let scene = page(doc.scene(&FontMetrics, theme)?);
                 let options =
                     png::Options::new(quality).with_scale(png::fit(&scene, quality.scale()));
                 let missing = png::missing_glyphs(&scene, None);
                 Ok((png::write(&scene, options)?, missing))
             }
             Format::Svg => {
-                let scene = doc.scene(&Approx, theme)?;
+                let scene = page(doc.scene(&Approx, theme)?);
                 Ok((scene::svg::write(&scene).into_bytes(), Vec::new()))
             }
         }
@@ -94,18 +103,20 @@ fn outcome(done: String, missing: &[char]) -> String {
     format!("{done}; no installed font has {chars}")
 }
 
-/// Writes `doc`'s diagram to `path` in `format`, at fine quality for PNG. A path that is the
+/// Writes `doc`'s diagram to `path` in `format`, at the selected PNG quality. A path that is the
 /// document's own file is refused, so an export never replaces the diagram's source.
 /// Gives the characters no font has.
 fn export_file(
     doc: &Document,
     format: Format,
     theme: &Theme,
+    quality: Quality,
     font: Option<&str>,
+    background: ExportBackground,
     path: &Path,
 ) -> Result<Vec<char>> {
     write_export(doc, path, || {
-        format.render_with_font(doc, theme, Quality::Fine, font)
+        format.render_with_font(doc, theme, quality, font, background)
     })
 }
 
@@ -149,13 +160,28 @@ impl Viewer {
         format!("{stem}.{}", format.extension())
     }
 
+    pub(crate) fn export_theme(&self) -> Theme {
+        let dark = match self.config.export_theme {
+            ExportTheme::Window => self.dark,
+            ExportTheme::Dark => true,
+            ExportTheme::Light => false,
+        };
+        let mut theme = if dark { Theme::DARK } else { Theme::LIGHT };
+        if let Some(size) = self.config.diagram_font.size {
+            theme = theme.with_font_size(size);
+        }
+        theme
+    }
+
     /// Writes the drawing to `path`, reporting the outcome in the status bar.
     pub fn export_to(&mut self, format: Format, path: &Path, cx: &mut Context<Self>) -> bool {
         let written = export_file(
             &self.doc,
             format,
-            &self.theme(),
-            self.diagram_font.family.as_deref(),
+            &self.export_theme(),
+            self.config.png_quality,
+            self.config.diagram_font.family.as_deref(),
+            self.config.export_background,
             path,
         );
         self.finish_export(written, path, cx)
@@ -171,7 +197,11 @@ impl Viewer {
             if !self.board.enabled() {
                 return Err(Error::new("no canvas to export"));
             }
-            let scene = self.board.composite(&self.theme());
+            let scene = match self.config.diagram_font.family.as_deref() {
+                Some(name) => self.export_board(&Font::load(name)?),
+                None if format == Format::Png => self.export_board(&FontMetrics),
+                None => self.export_board(&Approx),
+            };
             self.render_part(format, &scene)
         });
         self.finish_export(written, path, cx)
@@ -179,6 +209,7 @@ impl Viewer {
 
     fn render_part(&self, format: Format, scene: &scene::Scene) -> Result<(Vec<u8>, Vec<char>)> {
         let font = self
+            .config
             .diagram_font
             .family
             .as_deref()
@@ -194,7 +225,7 @@ impl Viewer {
                 Vec::new(),
             )),
             Format::Png => {
-                let quality = Quality::Fine;
+                let quality = self.config.png_quality;
                 let options =
                     png::Options::new(quality).with_scale(png::fit(scene, quality.scale()));
                 let missing = png::missing_glyphs(scene, font.as_ref());
@@ -339,9 +370,10 @@ impl Viewer {
         self.notice = Some(
             match Format::Png.render_with_font(
                 &self.doc,
-                &self.theme(),
+                &self.export_theme(),
                 Quality::Normal,
-                self.diagram_font.family.as_deref(),
+                self.config.diagram_font.family.as_deref(),
+                self.config.export_background,
             ) {
                 Ok((bytes, missing)) => {
                     log::debug!("copied a {} byte PNG", bytes.len());
@@ -374,7 +406,16 @@ mod tests {
         let path = dir.path().join("a.mmd");
         std::fs::write(&path, "flowchart LR\nA --> B\n").unwrap();
         let doc = Document::open(&path);
-        let err = export_file(&doc, Format::Svg, &Theme::LIGHT, None, &path).unwrap_err();
+        let err = export_file(
+            &doc,
+            Format::Svg,
+            &Theme::LIGHT,
+            Quality::Fine,
+            None,
+            ExportBackground::Theme,
+            &path,
+        )
+        .unwrap_err();
         assert_eq!(
             err.report(),
             format!(
@@ -387,7 +428,16 @@ mod tests {
             "flowchart LR\nA --> B\n"
         );
         let svg = dir.path().join("a.svg");
-        export_file(&doc, Format::Svg, &Theme::LIGHT, None, &svg).unwrap();
+        export_file(
+            &doc,
+            Format::Svg,
+            &Theme::LIGHT,
+            Quality::Fine,
+            None,
+            ExportBackground::Theme,
+            &svg,
+        )
+        .unwrap();
         assert!(std::fs::read_to_string(&svg).unwrap().starts_with("<svg"));
     }
 }

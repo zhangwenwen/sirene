@@ -68,6 +68,7 @@ pub(crate) enum Drag {
     },
     /// Moving the drawing with the pointer.
     Tile {
+        moved: bool,
         last: Point<Pixels>,
     },
     Map {
@@ -510,7 +511,10 @@ impl Viewer {
                     self.selected_tile = Some(i);
                     cx.notify();
                 }
-                self.drag = Some(Drag::Tile { last: e.position });
+                self.drag = Some(Drag::Tile {
+                    last: e.position,
+                    moved: false,
+                });
                 return;
             }
         }
@@ -518,7 +522,10 @@ impl Viewer {
             if e.click_count >= 2 {
                 self.edit_card(window, cx);
             } else {
-                self.drag = Some(Drag::Tile { last: e.position });
+                self.drag = Some(Drag::Tile {
+                    last: e.position,
+                    moved: false,
+                });
             }
             return;
         }
@@ -640,7 +647,10 @@ impl Viewer {
                     self.select(Vec::new(), cx);
                 }
                 self.drag = if self.board.enabled() && !self.focused_group() && !e.modifiers.shift {
-                    Some(Drag::Tile { last: e.position })
+                    Some(Drag::Tile {
+                        last: e.position,
+                        moved: false,
+                    })
                 } else {
                     Some(Drag::Pan { last: e.position })
                 };
@@ -707,7 +717,8 @@ impl Viewer {
                 self.anchor_group(&id, corner, next, window);
             }
             Some(Drag::Wire { at, .. } | Drag::Connect { at, .. }) => *at = e.position,
-            Some(Drag::Tile { last }) => {
+            Some(Drag::Tile { last, moved }) => {
+                *moved |= e.position != *last;
                 let delta = e.position - *last;
                 if let Some(tile) =
                     std::rc::Rc::make_mut(&mut self.board.tiles).get_mut(self.board.active)
@@ -738,6 +749,21 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let drag = self.drag.take();
+        if matches!(drag, Some(Drag::Tile { moved: true, .. })) && self.config.snap_grid {
+            let step = self.config.grid_spacing as f32;
+            let active = self.board.active;
+            if let Some(tile) = std::rc::Rc::make_mut(&mut self.board.tiles).get_mut(active) {
+                let x = (tile.origin.x / step).round() * step;
+                let y = ((tile.origin.y - crate::board::HEADER) / step).round() * step
+                    + crate::board::HEADER;
+                tile.origin = sirene_core::scene::Pt::new(x, y);
+                if let Some(p) = &mut self.doc.project {
+                    p.graphs[active].position = [x, y];
+                }
+                window.set_window_title(&self.doc.title());
+                cx.notify();
+            }
+        }
         if let Some(Drag::Wire { node, .. }) = drag {
             self.finish_wire(node, e.position, window, cx);
             return;

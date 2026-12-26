@@ -12,7 +12,7 @@ impl Viewer {
         if delta == 0 {
             g.collapsed = !g.collapsed;
         } else {
-            g.width = Some((g.width.unwrap_or(320) as i32 + delta).clamp(160, 1200) as u16);
+            g.width = Some((g.display_width(&self.config) as i32 + delta).clamp(160, 1200) as u16);
         }
         self.invalidate_drawing();
         w.set_window_title(&self.doc.title());
@@ -79,7 +79,7 @@ impl Viewer {
                 .collect();
             obstacles.sort_by(|a, b| a.origin.x.total_cmp(&b.origin.x));
             for t in obstacles {
-                if t.origin.x < x + g.width.unwrap_or(320) as f32 + 40. {
+                if t.origin.x < x + g.display_width(&self.config) as f32 + 40. {
                     x = x.max(t.origin.x + t.width() + 48.);
                 }
             }

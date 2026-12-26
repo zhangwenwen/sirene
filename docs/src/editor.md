@@ -7,6 +7,8 @@ opens these docs or the issue tracker, and sirene > About sirene shows the versi
 
 ## Starting Sirene
 
+Open [Settings](settings.md) with **Cmd+,** on macOS or **Ctrl+,** elsewhere.
+
 In an open project or workspace, **File > New Flowchart** (secondary-n) adds a flowchart
 to the current canvas. **File > New Diagram** adds a template from Mermaid,
 PlantUML or Graphviz DOT. Type a title and press Enter. In full-screen mode,
@@ -206,7 +208,7 @@ Give the folder a new name. Reopen it later with **File > Open** and select
 `project.sirene` inside the folder. Choose **File > New Project** for a
 single self-contained `.sirene` file.
 
-Both commands start with one editable Mermaid flowchart. When a project
+Both commands start with a Mermaid flowchart unless you change **First Diagram** in [Settings > Project](settings.md). When a project
 is open, Sirene switches projects in the same window. If you have unsaved edits,
 choose Save, Don't Save or Cancel before the new project is created. Sirene also
 reuses the welcome screen and untouched Untitled windows. Standalone files stay open.

@@ -7,7 +7,7 @@ The app window (`crates/sirene-gui`): one window per diagram file. Tests:
 ## GUISHE-1 Launching
 
 `sirene_gui::run(paths)` starts the app and opens one window per path, or a welcome screen
-when there are none. The welcome screen offers New Workspace, New Project,
+when there are none, unless project restoration succeeds (GUISHE-16). The welcome screen offers New Workspace, New Project,
 Open and recently opened .sirene projects in recency order. Show the enclosing
 folder name for project.sirene and the full path for each entry. Cancelling a
 dialog leaves the welcome screen in place. File > New Flowchart opens a scratch diagram.
@@ -23,7 +23,7 @@ by gpui's text system, right of the source pane (WYSIWY-1) and over a status bar
 placed in a frame 16px in from each edge of the drawing area, and below the shape bar when it
 is shown (WYSIWY-15): centered when it fits, and at the frame's top left when it does not. Fit
 Window and the fit on opening (GUISHE-8) fit the frame. The window's own lines (pane and bar
-borders) are in the GPUI Kit theme's border color. Scrolling pans; scrolling with the secondary
+borders) are in the GPUI Kit theme's border color. By default scrolling pans. With `scroll = zoom` the two gestures swap. Scrolling with the secondary
 modifier zooms. Native pinch events over the drawing multiply zoom by one plus the gesture
 delta and preserve the scene point under the pointer in single diagrams and shared canvases.
 Zoom is clamped to 10%-800%. The window title is the file name, or `Untitled`.
@@ -53,6 +53,7 @@ ems a character of text) lies wholly outside the drawing area is skipped.
 | ActualSize | secondary-0 | 100%, no pan |
 | FitWindow | secondary-9 | zoom so the drawing fits, no pan |
 | Reload | secondary-r | re-read the file, asking first when there are unsaved edits; nothing for Untitled (WYSIWY-5) |
+| Settings | secondary-, | Open or focus the single preferences window |
 | New Flowchart | secondary-n | add a flowchart to the project or open a standalone document (WYSIWY-7) |
 | New Directory | menu | add a directory in the current project |
 | New Workspace | secondary-alt-shift-n | create a new folder with a project.sirene manifest and separate content files |
@@ -142,7 +143,7 @@ While a label is being edited these keys go to its field. Tests:
 ExportPng and ExportSvg ask for a path (in the document's directory; for Untitled, the working
 directory, or the home directory when that is the filesystem root, as for an app started from
 Finder; named after the document with `.png` or `.svg`, else `diagram`) and write the drawing
-there in the window's theme: PNG as `sirene png` writes it at fine quality (DISPLA-12), SVG as
+there with the selected export theme and background. PNG follows the chosen quality, defaulting to fine (DISPLA-12), SVG as
 `sirene svg` does. A path that is the document's own file is refused (`cannot export to PATH:
 it is the diagram's own file`) and left as it was. CopyImage puts the drawing on the clipboard as a PNG at normal quality.
 The status bar shows `exported PATH`, `copied the drawing as an image`, or the error (`cannot
@@ -152,20 +153,47 @@ PNG with characters no font has, `; no installed font has U+XXXX, ...` follows (
 
 ## GUISHE-10 Settings and recent files
 
-`sirene_gui::run` keeps settings in `settings` under `SIRENE_CONFIG_DIR`, else the platform's
-configuration directory (`~/Library/Application Support/sirene` on macOS, `%APPDATA%\sirene` on
-Windows, `$XDG_CONFIG_HOME/sirene` or `~/.config/sirene` elsewhere), as `key = value` lines:
-`appearance` (`system`, `light`, `dark`), `editor_font`, `editor_font_size`, `diagram_font`,
-`diagram_font_size` (GUISHE-14), `window` (`WxH`), `source` (`shown`, `hidden`),
-`source_width`, and up to 10 `recent` paths, most recent first. A missing or unreadable file gives
-the defaults; unknown keys and bad values are skipped; a file that cannot be written is skipped.
-A save writes to a unique temporary file beside it and renames it over the file, so a crash never
-leaves it half written and simultaneous saves do not share a temporary file. A symlinked settings
-file stays a symlink: its target is written, keeping its permissions; a dangling symlink is not
-replaced.
-The Appearance, the fonts, Clear Recent, and showing or hiding the source pane are saved at once; the window
-size and pane width when a window closes and on Quit. Without `run` (as in tests), settings are
-kept in memory only.
+`sirene_gui::run` keeps what the user chose in `settings`, and what the app remembers by itself in
+`state`, both as `key = value` lines. Both are under `SIRENE_CONFIG_DIR` when it is set, else in
+`~/Library/Application Support/sirene` on macOS and `%APPDATA%\sirene` on Windows. Elsewhere
+`settings` is in `$XDG_CONFIG_HOME/sirene` or `~/.config/sirene`, and `state` in
+`$XDG_STATE_HOME/sirene` or `~/.local/state/sirene`.
+
+The core keys of `settings` follow. Canvas, connection, note and project keys are specified in GUISHE-16 and `docs/src/settings.md`.
+
+| Key | Values | Default |
+|-----|--------|---------|
+| `appearance` | `system`, `light`, `dark` (GUISHE-6) | `system` |
+| `scroll` | `pan`, `zoom` (GUISHE-2) | `pan` |
+| `editor_font`, `diagram_font` | a font family (GUISHE-14) | none |
+| `editor_font_size`, `diagram_font_size` | 6 to 72 (GUISHE-14) | 13, 14 |
+| `line_numbers`, `wrap`, `completion` | `on`, `off`: the source pane's line numbers, wrapping, and completion while typing (LSP-7) | `on` |
+| `tab_size` | 1 to 8 | 2 |
+| `export_theme` | `window`, `light`, `dark` (GUISHE-9) | `window` |
+| `export_background` | `theme`, `transparent` (GUISHE-9) | `theme` |
+| `png_quality` | `draft`, `normal`, `fine` (GUISHE-9) | `fine` |
+
+Blank lines and lines starting with `#` are skipped. A line without `=`, an unknown key, and a bad
+value are skipped and reported as `line N: WHAT` (GUISHE-16); the last good line of a key counts. A
+setting at its default has no line. A save reads the file again, changes, adds, or removes the
+lines of the settings that changed, and leaves every other line as it is, so comments, unknown
+keys, and another program's changes stay; with nothing changed nothing is written. While the app
+runs the file is read every second, and a change made to it is applied to open windows; a file that
+is missing or cannot be read then changes nothing. A file that cannot be read at launch gives the
+defaults, is reported, and is never written.
+
+The keys of `state` are `window` (`WxH`), `source` (`shown`, `hidden`), `source_width`, and up to 10
+`recent` paths, most recent first; unknown keys and bad values are skipped. Versions up to 0.13 had
+them in `settings`: they are read from there when there is no `state`, and move to it on the next
+save. A recent file is added to the list as `state` has it then, so that several running sirenes
+keep each other's.
+
+A save writes to a unique temporary file beside the file and renames it over it, so a crash never
+leaves it half written and simultaneous saves do not share a temporary file. A symlinked file stays
+a symlink: its target is written, keeping its permissions; a dangling symlink is not replaced.
+Settings, Clear Recent, and showing or hiding the source pane are saved at once; the window size and
+pane width when a window closes and on Quit. Without `run` (as in tests), all of it is kept in
+memory only.
 
 Opening a file (from the command line, Open, Open Recent, or the platform), showing one in a blank
 window, and Save As put its resolved path first in File > Open Recent, once. Open Recent opens the
@@ -226,6 +254,35 @@ license, and the repository URL, and an OK button. On macOS it then has Hide sir
 browser: sirene Documentation (`https://jaemk.github.io/sirene/`), Keys (its
 `guide/keys.html`), and Report an Issue (`https://github.com/jaemk/sirene/issues`). Tests:
 `about_and_help` in `crates/sirene-gui/src/window_tests/shell.rs`.
+
+## GUISHE-16 Settings window
+
+The application has one searchable Settings window. Reopening brings it forward.
+Escape, Close Window or closing the last diagram dismisses it. Show the file
+path, the first three configuration problems, the count of further problems
+and persistence errors. Open Settings File creates a commented template if
+needed and opens it in the system editor.
+
+General, Editor, Diagram, Canvas, Connections, Notes, Project and Export each
+support resetting to defaults. All 29 options, their keys, values and defaults
+are listed in `docs/src/settings.md`. Apply them to all viewers without
+modifying the project model. Keep the existing font panel synchronized.
+
+- Canvas backgrounds and a zoom-adaptive world grid are display-only.
+  Optional snap aligns the header on drop. Zoom sensitivity applies to wheel and pinch.
+- Project link routing must agree for normal paint, drag preview, selection and
+  hit testing. Arrowheads mark references and dash patterns mark annotations.
+- Markdown preview respects explicit card widths. Typeset standalone math
+  outside fenced code with bounded work. Keep the source for edits and show
+  text as fallback. Changing note metrics invalidates inactive cards too.
+- With no explicit launch arguments, optional restoration selects the first
+  readable project in recents, falling back to the welcome screen. Optional
+  automatic saving uses the regular guarded project write every 30 seconds,
+  without an overwrite approval. Never auto-save standalone documents or
+  files in conflict. The starter preference applies to newly created projects
+  and workspaces only.
+
+Tests live in `window_tests/preferences.rs`, `settings.rs` and `board/curve.rs`.
 
 ### Project architecture inspection
 

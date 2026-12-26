@@ -13,7 +13,7 @@ impl Viewer {
             t.list_hover,
             t.border,
         );
-        let projects = settings::get(cx)
+        let projects = settings::state(cx)
             .recent
             .iter()
             .filter(|p| crate::project::is_project(p))

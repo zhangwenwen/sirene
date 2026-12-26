@@ -75,10 +75,14 @@ fn fnv1a(bytes: &[u8]) -> u32 {
 /// The SVG elements of `scene`, and the offsets in them where each id starts (clip paths are
 /// `clipN`).
 fn body(scene: &Scene, markup: &dyn Fn(&str, TextStyle) -> String) -> (String, Vec<usize>) {
-    let mut out = format!(
-        "<rect width=\"100%\" height=\"100%\"{}/>\n",
-        paint("fill", scene.background)
-    );
+    let mut out = if scene.background.a == 0 {
+        String::new()
+    } else {
+        format!(
+            "<rect width=\"100%\" height=\"100%\"{}/>\n",
+            paint("fill", scene.background)
+        )
+    };
     let mut ids = Vec::new();
     let mut clips = 0usize;
     for e in &scene.elements {

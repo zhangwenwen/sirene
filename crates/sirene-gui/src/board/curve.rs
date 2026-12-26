@@ -1,5 +1,35 @@
 //! Screen-space project links. Only the local anchor bounds are cached.
 use crate::paint;
+use crate::settings::{Config, LinkColor, LinkRoute};
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Style {
+    route: LinkRoute,
+    color: LinkColor,
+    hide_arrows: bool,
+    solid_notes: bool,
+}
+
+impl Style {
+    pub(super) fn from_config(config: &Config) -> Self {
+        Self {
+            route: config.link_route,
+            color: config.link_color,
+            hide_arrows: !config.link_arrows,
+            solid_notes: !config.link_dashes,
+        }
+    }
+
+    pub(super) fn color(self, accent: Hsla) -> Hsla {
+        match self.color {
+            LinkColor::Accent => accent,
+            LinkColor::Blue => gpui::rgb(0x4088f5).into(),
+            LinkColor::Teal => gpui::rgb(0x10a58b).into(),
+            LinkColor::Orange => gpui::rgb(0xe78122).into(),
+            LinkColor::Purple => gpui::rgb(0x9564df).into(),
+        }
+    }
+}
 use gpui::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, point, px};
 
 type P = Point<Pixels>;
@@ -48,15 +78,43 @@ fn route(from: Bounds<Pixels>, to: Bounds<Pixels>) -> [P; 4] {
     [start, start + u * reach - lift, end - u * reach - lift, end]
 }
 
+// A cubic uses two controls, a polyline uses two bends. Both painting and
+// pointer selection consume the same four points.
+fn points(from: Bounds<Pixels>, to: Bounds<Pixels>, style: LinkRoute) -> [P; 4] {
+    let curve = route(from, to);
+    let [a, _, _, b] = curve;
+    match style {
+        LinkRoute::Curve => curve,
+        LinkRoute::Straight => [a, a, b, b],
+        LinkRoute::Elbow => {
+            let gap_x =
+                (to.center().x - from.center().x).abs() - (from.size.width + to.size.width) * 0.5;
+            let gap_y =
+                (to.center().y - from.center().y).abs() - (from.size.height + to.size.height) * 0.5;
+            if gap_x.max(gap_y) <= px(0.) {
+                return curve;
+            }
+            if gap_x >= gap_y {
+                let mid = (a.x + b.x) * 0.5;
+                [a, point(mid, a.y), point(mid, b.y), b]
+            } else {
+                let mid = (a.y + b.y) * 0.5;
+                [a, point(a.x, mid), point(b.x, mid), b]
+            }
+        }
+    }
+}
+
 pub(super) fn draw(
     from: Bounds<Pixels>,
     to: Bounds<Pixels>,
     note: bool,
+    style: Style,
     clip: &Bounds<Pixels>,
     color: Hsla,
     window: &mut Window,
 ) {
-    let points = route(from, to);
+    let points = points(from, to, style.route);
     let [a, c1, c2, b] = points;
     // A Bézier is contained in its control hull, including the curved
     // portion that may still be visible with both endpoints offscreen.
@@ -73,22 +131,30 @@ pub(super) fn draw(
     }
     let length = |d: P| f32::from(d.x).hypot(f32::from(d.y));
     let span = length(b - a);
-    let tangent = b - c2;
+    let tangent = if b == c2 { b - a } else { b - c2 };
     let norm = length(tangent);
     if !span.is_finite() || span < 1. || !norm.is_finite() || norm < 0.01 {
         return;
     }
     let mut path = PathBuilder::stroke(px(if note { 1.7 } else { 2. }));
-    if note {
+    if note && !style.solid_notes {
         let step = (span / 400.).max(10.);
         path = path.dash_array(&[px(step * 0.56), px(step * 0.44)]);
     }
     path.move_to(a);
-    path.cubic_bezier_to(b, c1, c2);
+    match style.route {
+        LinkRoute::Curve => path.cubic_bezier_to(b, c1, c2),
+        LinkRoute::Straight => path.line_to(b),
+        LinkRoute::Elbow => {
+            path.line_to(c1);
+            path.line_to(c2);
+            path.line_to(b)
+        }
+    };
     if let Ok(path) = path.build() {
         window.paint_path(path, color);
     }
-    if !note {
+    if !note && !style.hide_arrows {
         let u = tangent * ((span * 0.35).min(8.) / norm);
         let v = point(-u.y, u.x) * 0.5;
         paint::line(b, b - u + v, color, window);
@@ -97,8 +163,8 @@ pub(super) fn draw(
 }
 
 /// Follow the rendered curve, including the gaps of dashed annotations.
-pub(super) fn hit(from: Bounds<Pixels>, to: Bounds<Pixels>, p: P) -> bool {
-    let [a, c, d, b] = route(from, to);
+pub(super) fn hit(from: Bounds<Pixels>, to: Bounds<Pixels>, p: P, style: Style) -> bool {
+    let [a, c, d, b] = points(from, to, style.route);
     let controls = [a, c, d, b];
     let r = px(6.);
     if controls.iter().all(|q| q.x < p.x - r)
@@ -109,15 +175,21 @@ pub(super) fn hit(from: Bounds<Pixels>, to: Bounds<Pixels>, p: P) -> bool {
         return false;
     }
     let dot = |x: P, y: P| f32::from(x.x) * f32::from(y.x) + f32::from(x.y) * f32::from(y.y);
+    let near = |prev: P, q: P| {
+        let v = q - prev;
+        let diff = p - prev - v * (dot(p - prev, v) / dot(v, v).max(0.001)).clamp(0., 1.);
+        dot(diff, diff) <= 36.
+    };
+    if style.route != LinkRoute::Curve {
+        return controls.windows(2).any(|pair| near(pair[0], pair[1]));
+    }
     let mut prev = a;
     let n = (dot(b - a, b - a).sqrt() / 12.).clamp(24., 256.) as usize;
     for i in 1..=n {
         let t = i as f32 / n as f32;
         let s = 1. - t;
         let q = a * (s * s * s) + c * (3. * s * s * t) + d * (3. * s * t * t) + b * (t * t * t);
-        let v = q - prev;
-        let diff = p - prev - v * (dot(p - prev, v) / dot(v, v).max(0.001)).clamp(0., 1.);
-        if dot(diff, diff) <= 36. {
+        if near(prev, q) {
             return true;
         }
         prev = q;
@@ -149,5 +221,25 @@ mod tests {
     fn overlapping_objects_use_external_handles() {
         let [a, c, d, b] = route(rect(0., 0.), rect(90., 10.));
         assert!(c.x > a.x && d.x > b.x);
+    }
+
+    #[test]
+    fn links_follow_the_displayed_route() {
+        let a = rect(0., 0.);
+        let b = rect(300., 130.);
+        let straight = Style {
+            route: LinkRoute::Straight,
+            ..Default::default()
+        };
+        let elbow = Style {
+            route: LinkRoute::Elbow,
+            ..Default::default()
+        };
+        let bend = point(px(200.), px(30.));
+        let diagonal = point(px(150.), px(62.5));
+        assert!(hit(a, b, bend, elbow));
+        assert!(!hit(a, b, bend, straight));
+        assert!(hit(a, b, diagonal, straight));
+        assert!(!hit(a, b, diagonal, elbow));
     }
 }

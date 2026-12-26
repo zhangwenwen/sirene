@@ -34,7 +34,7 @@ use crate::document::{Disk, Document};
 use crate::drawing::{Drag, Item, LabelEdit};
 use crate::fonts::FontPanel;
 use crate::paint::{self, Metrics, Placement};
-use crate::settings::{self, FontChoice, Settings};
+use crate::settings::{self, Config, Settings};
 use crate::styles::StylePanel;
 use crate::{
     About, ActualSize, CloseWindow, FitWindow, NextDiagram, Open, PreviousDiagram, Redo, Reload,
@@ -99,7 +99,8 @@ pub struct Viewer {
     pub fonts: Option<Entity<FontPanel>>,
     pub show_fonts: bool,
     /// The drawing's font, as the settings last had it.
-    pub(crate) diagram_font: FontChoice,
+    pub(crate) config: Config,
+    autosave_elapsed: Duration,
     /// Source and board layout changes in drawing undo order.
     pub(crate) history: Vec<crate::drawing::Change>,
     pub(crate) future: Vec<crate::drawing::Change>,
@@ -166,9 +167,27 @@ fn is_dark(a: WindowAppearance) -> bool {
 
 /// Whether `window` draws dark: the Appearance setting, or the system's appearance.
 fn effective_dark(window: &Window, cx: &App) -> bool {
-    settings::get(cx)
+    settings::config(cx)
         .appearance
         .is_dark(is_dark(window.appearance()))
+}
+
+fn configure(
+    source: &mut EditorState,
+    config: &Config,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    source.set_line_number(config.line_numbers, window, cx);
+    source.set_soft_wrap(config.wrap, window, cx);
+    let tab_size = config.tab_size;
+    source.set_tab_size(
+        text::TabSize {
+            tab_size,
+            hard_tabs: false,
+        },
+        cx,
+    );
 }
 
 impl Viewer {
@@ -180,6 +199,7 @@ impl Viewer {
         let lang = doc.lang();
         let source = cx.new(|cx| {
             let mut state = EditorState::new(window, cx).default_value(text);
+            configure(&mut state, &settings::config(cx).clone(), window, cx);
             state.set_highlighter_factory(highlighter, cx);
             crate::assist::install(&mut state, lang);
             state
@@ -195,15 +215,27 @@ impl Viewer {
         // The Appearance setting, and the pane, follow the app's settings (GUISHE-10).
         let chosen = cx.observe_global_in::<Settings>(window, |v, window, cx| {
             v.set_dark(effective_dark(window, cx), cx);
-            let font = &settings::get(cx).diagram_font;
-            if v.diagram_font != *font {
-                v.diagram_font = font.clone();
-                v.scene = None;
-                v.board.restyle = true;
+            let config = settings::config(cx).clone();
+            if v.config != config {
+                if v.config.diagram_font != config.diagram_font
+                    || v.config.note_font != config.note_font
+                    || v.config.note_width != config.note_width
+                    || v.config.note_math != config.note_math
+                {
+                    v.invalidate_drawing();
+                    v.board.restyle = true;
+                }
+                if (v.config.tab_size, v.config.line_numbers, v.config.wrap)
+                    != (config.tab_size, config.line_numbers, config.wrap)
+                {
+                    v.source
+                        .update(cx, |s, cx| configure(s, &config, window, cx));
+                }
+                v.config = config;
             }
             cx.notify();
             // Open Recent changed: rebuild the window's menus.
-            let recent = &settings::get(cx).recent;
+            let recent = &settings::state(cx).recent;
             if let Some(bar) = &v.menu_bar
                 && v.menu_recent != *recent
             {
@@ -234,7 +266,7 @@ impl Viewer {
         }
         let dark = effective_dark(window, cx);
         KitTheme::change(theme_mode(dark), Some(window), cx);
-        let remembered = settings::get(cx);
+        let remembered = settings::state(cx);
         let show_source = remembered.show_source;
         // A pane remembered from a wider window still leaves room for the drawing.
         let source_width = settings::source_width_in(
@@ -243,7 +275,7 @@ impl Viewer {
         );
         let panes = cx.new(|_| ResizableState::default());
         let menu_bar = crate::IN_WINDOW_MENUS.then(|| AppMenuBar::new(cx));
-        let menu_recent = settings::get(cx).recent.clone();
+        let menu_recent = settings::state(cx).recent.clone();
         let me = cx.entity().downgrade();
         let styles = cx.new(|cx| StylePanel::new(me, window, cx));
         let mut viewer = Self {
@@ -276,7 +308,8 @@ impl Viewer {
             show_styles: false,
             fonts: None,
             show_fonts: false,
-            diagram_font: settings::get(cx).diagram_font.clone(),
+            config: settings::config(cx).clone(),
+            autosave_elapsed: Duration::ZERO,
             history: Vec::new(),
             future: Vec::new(),
             fit_pending: true,
@@ -403,6 +436,33 @@ impl Viewer {
             Disk::Reloaded => self.after_reload(window, cx),
             Disk::Conflict => cx.notify(),
         }
+        self.autosave(window, cx);
+    }
+
+    fn autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.autosave
+            || self.doc.project.is_none()
+            || self.doc.path.is_none()
+            || self.doc.disk_changed
+            || self.doc.read_error.is_some()
+            || self.doc.write_error.is_some()
+        {
+            self.autosave_elapsed = Duration::ZERO;
+            return;
+        }
+        self.autosave_elapsed += POLL;
+        if self.autosave_elapsed < Duration::from_secs(30)
+            || self.drag.is_some()
+            || self.label.is_some()
+            || self.name_field.is_some()
+        {
+            return;
+        }
+        self.autosave_elapsed = Duration::ZERO;
+        if self.doc.is_edited() {
+            // Apply the same on-disk conflict checks as Save, without authorizing an overwrite.
+            self.write_file(window, cx, None);
+        }
     }
 
     /// Shows `doc` in place of the current document.
@@ -410,6 +470,7 @@ impl Viewer {
         let was_welcome = std::mem::take(&mut self.welcome);
         self.board = Board::default();
         self.doc = doc;
+        self.autosave_elapsed = Duration::ZERO;
         self.show_fresh(window, cx);
         if was_welcome {
             if self.show_source && self.doc.project.is_none() {
@@ -659,7 +720,7 @@ impl Viewer {
 
     /// The theme of the drawing and its exports, at the chosen text size.
     pub fn theme(&self) -> Theme {
-        match self.diagram_font.size {
+        match self.config.diagram_font.size {
             Some(size) => self.colors().with_font_size(size),
             None => self.colors(),
         }
@@ -668,10 +729,23 @@ impl Viewer {
     /// The font the drawing's text is measured and painted in.
     pub(crate) fn drawing_font(&self, window: &Window) -> gpui::Font {
         let mut font = window.text_style().font();
-        if let Some(family) = &self.diagram_font.family {
+        if let Some(family) = &self.config.diagram_font.family {
             font.family = family.clone().into();
         }
         font
+    }
+
+    pub(crate) fn card_scene(
+        &self,
+        card: &crate::project::Graph,
+        window: &Window,
+        theme: &Theme,
+    ) -> Scene {
+        let mut font = self.drawing_font(window);
+        if let Some(family) = &self.config.note_font.family {
+            font.family = family.clone().into();
+        }
+        card.preview(&Metrics { window, font }, theme, &self.config)
     }
 
     /// The drawing, built on first use after a change.
@@ -691,7 +765,7 @@ impl Viewer {
             .get(&block)
             .filter(|m| self.doc.project.is_none() && !m.is_empty() && self.doc.takes_shapes());
         let result = if let Some(card) = self.doc.card() {
-            Ok(card.preview(&metrics, &theme))
+            Ok(self.card_scene(card, window, &theme))
         } else if (self.tools.simplified && self.doc.takes_shapes())
             || overrides.is_some()
             || matches!(self.drag, Some(Drag::Move { .. }))
@@ -917,7 +991,8 @@ impl Viewer {
         }
         self.show_source = !self.show_source;
         let shown = self.show_source;
-        settings::update(cx, |s| s.show_source = shown);
+        settings::remember(cx, |s| s.show_source = shown);
+        settings::save(cx);
         if self.show_source {
             self.source.update(cx, |s, cx| s.focus(window, cx));
         } else {
@@ -948,13 +1023,7 @@ impl Viewer {
 
     /// Shows the version, license, and home page in a dialog (GUISHE-15).
     fn about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
-        let (title, detail) = crate::about();
-        let answer = window.prompt(PromptLevel::Info, &title, Some(&detail), &["OK"], cx);
-        // The only answer is OK.
-        cx.spawn(async move |_, _| {
-            let _ = answer.await;
-        })
-        .detach();
+        crate::show_about(window, cx);
     }
 
     fn toggle_fonts(&mut self, _: &ToggleFonts, window: &mut Window, cx: &mut Context<Self>) {
@@ -1235,7 +1304,7 @@ impl Viewer {
                 if v.doc.path != current {
                     return;
                 }
-                match crate::workspace::create(path, folder) {
+                match crate::workspace::create_with(path, folder, v.config.project_start) {
                     Ok(path) => {
                         crate::note_recent(&path, cx);
                         v.set_document(Document::open(&path), w, cx);
@@ -1381,7 +1450,12 @@ impl Viewer {
             return;
         }
         if e.delta.is_finite() && e.delta != 0. {
-            self.zoom_at(e.position, 1. + e.delta, window, cx);
+            self.zoom_at(
+                e.position,
+                1. + e.delta * self.config.zoom_speed as f32 / 100.,
+                window,
+                cx,
+            );
         }
     }
 
@@ -1390,8 +1464,8 @@ impl Viewer {
             return;
         }
         let delta = e.delta.pixel_delta(px(20.0));
-        if e.modifiers.secondary(cx) {
-            let factor = (-f32::from(delta.y) / 200.0).exp();
+        if e.modifiers.secondary(cx) != (self.config.scroll == settings::Scroll::Zoom) {
+            let factor = (-f32::from(delta.y) * self.config.zoom_speed as f32 / 20000.0).exp();
             if self.board.enabled() {
                 self.zoom_at(e.position, factor, window, cx);
             } else {
@@ -1585,7 +1659,7 @@ impl Render for Viewer {
         let menu_viewer = this.clone();
         let font = window.text_style().font();
         let drawing_font = self.drawing_font(window);
-        let editor_font = settings::get(cx).editor_font.clone();
+        let editor_font = settings::config(cx).editor_font.clone();
         // The window's own lines are the kit theme's, not the diagram's.
         let rule = cx.theme().border;
         let accent = paint::color(theme.accent);

@@ -390,7 +390,7 @@ impl Viewer {
                 panel = panel.child(self.outline(cx));
             }
         } else {
-            let recent = settings::get(cx)
+            let recent = settings::state(cx)
                 .recent
                 .iter()
                 .filter(|p| crate::project::is_project(p))

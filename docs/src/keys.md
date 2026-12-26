@@ -8,6 +8,7 @@ Select All act on that text instead.
 
 | Keys | Action |
 |---|---|
+| secondary-, | Open [Settings](settings.md) |
 | secondary-n | Add a flowchart to the project, or create a standalone document outside a project |
 | secondary-alt-n | New Project (single .sirene file) |
 | secondary-alt-shift-n | New Workspace (folder) |
@@ -58,7 +59,7 @@ Select All act on that text instead.
 | secondary-9 | Fit the window |
 | secondary-8 | Fit the selection |
 | arrows (drawing) | Pan; shift for further |
-| secondary-scroll | Zoom |
+| secondary-scroll | Zoom by default, or pan when Scrolling is Zoom |
 
 ## Mouse
 
@@ -75,4 +76,4 @@ Select All act on that text instead.
 | drag from a node to a node | Connect them |
 | drag from a node to empty space | Add a node linked from it |
 | drag a node onto a subgraph | Move it into the subgraph |
-| drag empty space, or scroll | Pan |
+| drag empty space, or scroll | Pan by default. See [Settings](settings.md) to swap scrolling and secondary-scroll. |

@@ -448,6 +448,21 @@ pub(crate) const DOT: Starter = (
 ",
 );
 
+impl crate::settings::ProjectStart {
+    pub(crate) fn source(self) -> &'static str {
+        use crate::settings::Named;
+        match self {
+            Self::Flowchart => crate::document::STARTER,
+            Self::Dot => DOT.1,
+            _ => MERMAID
+                .iter()
+                .chain(MORE_MERMAID)
+                .find(|(name, _)| name.eq_ignore_ascii_case(self.name()))
+                .map_or(crate::document::STARTER, |s| s.1),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use sirene_core::ascii::Options;

@@ -21,7 +21,7 @@ fn click(vcx: &mut VisualTestContext, selector: &'static str) {
 #[gpui::test]
 fn the_panel_sets_text_sizes(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("settings");
+    let file = settings::Files::in_dir(dir.path());
     cx.update(|cx| cx.set_global(Settings::load(file.clone())));
     let doc = common::write(dir.path(), "a.mmd", "flowchart LR\n  A --> B\n");
     let (viewer, vcx) = open(cx, Document::open(&doc));
@@ -56,14 +56,14 @@ fn the_panel_sets_text_sizes(cx: &mut TestAppContext) {
     }
     assert!(line_height(vcx) > before);
     let saved = Settings::load(file.clone());
-    assert_eq!(saved.diagram_font.size, Some(15.0));
-    assert!(saved.editor_font.size.is_some());
+    assert_eq!(saved.config.diagram_font.size, Some(15.0));
+    assert!(saved.config.editor_font.size.is_some());
 
     click(vcx, "diagram-size-reset");
     click(vcx, "editor-size-reset");
     assert_eq!(sizes(vcx), [14.0, 14.0]);
     assert_eq!(line_height(vcx), before);
-    assert_eq!(Settings::load(file).diagram_font.size, None);
+    assert_eq!(Settings::load(file).config.diagram_font.size, None);
 }
 
 #[gpui::test]

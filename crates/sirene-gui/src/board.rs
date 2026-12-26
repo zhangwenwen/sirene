@@ -59,6 +59,7 @@ pub(crate) struct Board {
     pub active: usize,
     pub dirty: bool,
     pub restyle: bool,
+    pub(crate) style: curve::Style,
 }
 
 impl Board {
@@ -140,6 +141,12 @@ impl Board {
             font,
             selected_tile,
         } = metrics;
+        let config = crate::settings::config(cx);
+        paint_canvas(config, camera, clip, theme, window);
+        let mut note_font = (*font).clone();
+        if let Some(family) = &config.note_font.family {
+            note_font.family = family.clone().into();
+        }
         for i in self.order() {
             let tile = &self.tiles[i];
             let bounds = tile.bounds(camera);
@@ -191,7 +198,14 @@ impl Board {
                 let _ = window.paint_image(area, area, Default::default(), data.clone(), 0, false);
             }
             if !tile.card || camera.zoom >= 0.25 {
-                paint::paint(&tile.scene, &at, Some(clip), font, window, cx);
+                paint::paint(
+                    &tile.scene,
+                    &at,
+                    Some(clip),
+                    if tile.card { &note_font } else { font },
+                    window,
+                    cx,
+                );
             }
             window.paint_quad(gpui::quad(
                 bounds,
@@ -215,13 +229,69 @@ impl Board {
                         a,
                         b,
                         link.annotation,
+                        self.style,
                         clip,
-                        paint::color(theme.accent),
+                        self.style.color(paint::color(theme.accent)),
                         window,
                     );
                 }
             }
         }
+    }
+}
+
+fn paint_canvas(
+    config: &crate::settings::Config,
+    camera: &Placement,
+    clip: &Bounds<Pixels>,
+    theme: &Theme,
+    window: &mut Window,
+) {
+    use crate::settings::CanvasBackground;
+    let background = match config.canvas_background {
+        CanvasBackground::Theme => theme.background,
+        CanvasBackground::Paper => sirene_core::scene::Color::rgb(0xf6f3eb),
+        CanvasBackground::Slate => sirene_core::scene::Color::rgb(0x202838),
+    };
+    window.paint_quad(gpui::fill(*clip, paint::color(background)));
+    if !config.canvas_grid {
+        return;
+    }
+    let mut step = config.grid_spacing as f32 * camera.zoom;
+    if !step.is_finite() || step <= 0. {
+        return;
+    }
+    // Keep the number of lines bounded at the farthest zoom.
+    while step < 12. {
+        step *= 2.;
+    }
+    let ink = if background.r > 128 {
+        gpui::rgba(0x25405a1a)
+    } else {
+        gpui::rgba(0xe0ebff22)
+    };
+    let offset = |delta: Pixels| f32::from(delta).rem_euclid(step);
+    let mut x = offset(camera.origin.x - clip.origin.x);
+    while x < f32::from(clip.size.width) {
+        window.paint_quad(gpui::fill(
+            Bounds::new(
+                clip.origin + point(px(x), px(0.)),
+                size(px(1.), clip.size.height),
+            ),
+            ink,
+        ));
+        x += step;
+    }
+    let mut y = offset(camera.origin.y - clip.origin.y);
+    while y < f32::from(clip.size.height) {
+        window.paint_quad(gpui::fill(
+            Bounds::new(
+                clip.origin + point(px(0.), px(y)),
+                size(clip.size.width, px(1.)),
+            ),
+            ink,
+        ));
+        y += step;
     }
 }
 
@@ -233,6 +303,71 @@ pub(crate) struct BoardPainter<'a> {
 }
 
 impl Viewer {
+    fn board_diagram(
+        &self,
+        i: usize,
+        code: &str,
+        lang: Lang,
+        folds: &std::collections::BTreeMap<String, bool>,
+        metrics: &impl sirene_core::scene::TextMetrics,
+        theme: &Theme,
+    ) -> Scene {
+        let mut lowered = diagram::lower_as(code, Some(lang));
+        if lowered.kind == diagram::Kind::Flowchart
+            && let diagram::Diagram::Graph(chart) = &mut lowered.diagram
+        {
+            crate::project::apply_folds(folds, chart);
+            if self.simple_view() {
+                crate::project::simplify(chart);
+            }
+        }
+        let mut scene = lowered
+            .scene(metrics, theme)
+            .unwrap_or_else(|e| crate::document::error_scene(&e, theme));
+        if let diagram::Diagram::Graph(chart) = &lowered.diagram
+            && let Some(notes) = self.notes_for(i, chart, &scene)
+        {
+            scene.elements.extend(notes.elements);
+        }
+        scene
+    }
+
+    /// Keep the editor cache intact when exporting with different colors.
+    pub(crate) fn export_board(&self, metrics: &impl sirene_core::scene::TextMetrics) -> Scene {
+        let theme = self.export_theme();
+        let clear = self.config.export_background == crate::settings::ExportBackground::Transparent;
+        let recolor = theme.background != self.theme().background;
+        if !clear && !recolor {
+            return self.board.composite(&theme);
+        }
+        let mut board = self.board.clone();
+        for (i, tile) in Rc::make_mut(&mut board.tiles).iter_mut().enumerate() {
+            if recolor {
+                let scene = if let Some(card) = self
+                    .doc
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.graphs.get(i))
+                    .filter(|g| g.card())
+                {
+                    card.preview(metrics, &theme, &self.config)
+                } else {
+                    self.board_diagram(i, &tile.source, tile.lang, &tile.folds, metrics, &theme)
+                };
+                tile.scene = Rc::new(scene);
+            }
+            if clear && !tile.card {
+                let scene = Rc::make_mut(&mut tile.scene);
+                scene.background = scene.background.with_alpha(0);
+            }
+        }
+        let mut out = board.composite(&theme);
+        if clear {
+            out.background = out.background.with_alpha(0);
+        }
+        out
+    }
+
     pub(crate) fn sync_board(&mut self, window: &Window, active: Rc<Scene>) {
         let Some((n, count, _)) = self
             .doc
@@ -247,6 +382,7 @@ impl Viewer {
             self.board = Board::default();
             return;
         };
+        self.board.style = curve::Style::from_config(&self.config);
         if !self.board.restyle && !self.board.dirty && self.board.enabled() {
             return;
         }
@@ -294,30 +430,14 @@ impl Viewer {
                 {
                     t.scene.clone()
                 } else {
-                    Rc::new(card.preview(&metrics, &theme))
+                    Rc::new(self.card_scene(card, window, &theme))
                 }
             } else if let Some(t) = old.filter(|t| {
                 !self.board.restyle && t.folds == folds && t.lang == lang && &*t.source == code
             }) {
                 t.scene.clone()
             } else {
-                let mut lowered = diagram::lower_as(code, Some(lang));
-                if lowered.kind == diagram::Kind::Flowchart
-                    && let diagram::Diagram::Graph(chart) = &mut lowered.diagram
-                {
-                    crate::project::apply_folds(&folds, chart);
-                    if self.simple_view() {
-                        crate::project::simplify(chart);
-                    }
-                }
-                let mut scene = lowered
-                    .scene(&metrics, &theme)
-                    .unwrap_or_else(|e| crate::document::error_scene(&e, &theme));
-                if let diagram::Diagram::Graph(chart) = &lowered.diagram
-                    && let Some(notes) = self.notes_for(i, chart, &scene)
-                {
-                    scene.elements.extend(notes.elements);
-                }
+                let scene = self.board_diagram(i, code, lang, &folds, &metrics, &theme);
                 Rc::new(scene)
             };
             let name = graph.map_or_else(|| format!("Diagram {}", i + 1), |g| g.name.clone());
@@ -431,6 +551,7 @@ impl Viewer {
             active: n - 1,
             dirty: false,
             restyle: false,
+            style: self.board.style,
         };
     }
 
@@ -689,7 +810,7 @@ impl Board {
         for (i, t) in self.tiles.iter().enumerate().rev() {
             for l in t.links.iter().rev() {
                 if let Some((a, b)) = self.ends(i, l, camera)
-                    && curve::hit(a, b, p)
+                    && curve::hit(a, b, p, self.style)
                 {
                     return Some((i, l.index));
                 }
@@ -714,7 +835,15 @@ impl Board {
                 .and_then(|t| t.links.iter().find(|l| l.index == k))
             && let Some((a, b)) = self.ends(i, l, camera)
         {
-            curve::draw(a, b, l.annotation, clip, gpui::rgb(0xf28c28).into(), w);
+            curve::draw(
+                a,
+                b,
+                l.annotation,
+                self.style,
+                clip,
+                gpui::rgb(0xf28c28).into(),
+                w,
+            );
         }
         if let Some((start, p)) = preview {
             let dst = self
@@ -735,8 +864,9 @@ impl Board {
                 Area::new(start, Default::default()),
                 Area::new(p, Default::default()),
                 false,
+                self.style,
                 clip,
-                accent,
+                self.style.color(accent),
                 w,
             );
         }
