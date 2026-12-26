@@ -448,3 +448,24 @@ fn connected_layout_restores_mermaid_routing_without_removing_comments(cx: &mut 
     cx.run_until_parked();
     assert_eq!(source(&v, cx), src);
 }
+
+#[gpui::test]
+fn backspace_removes_nested_subgraph_as_one_edit(cx: &mut TestAppContext) {
+    let src = "flowchart LR\nsubgraph outer [Encoder]\n  subgraph inner [Block]\n    A --> B\n  end\nend\nB --> C\nC --> D\nlinkStyle 2 stroke:red\n";
+    let (viewer, cx) = open_src(cx, src);
+    let at = corner(&viewer, cx, "outer");
+    cx.simulate_click(at, Modifiers::none());
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    let result = source(&viewer, cx);
+    assert!(
+        !result.contains("subgraph") && !result.contains("B"),
+        "{result}"
+    );
+    assert!(
+        result.contains("C --> D\nlinkStyle 0 stroke:red"),
+        "{result}"
+    );
+    cx.dispatch_action(crate::Undo);
+    assert_eq!(source(&viewer, cx), src);
+}

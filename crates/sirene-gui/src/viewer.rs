@@ -81,6 +81,7 @@ pub struct Viewer {
     pub dark: bool,
     /// Selected nodes and edges, in selection order (WYSIWY-9).
     pub selection: Vec<Item>,
+    pub(crate) selected_tile: Option<usize>,
     pub(crate) selected_subgraph: Option<String>,
     /// The open label field (WYSIWY-10).
     pub label: Option<LabelEdit>,
@@ -257,6 +258,7 @@ impl Viewer {
             pan: Point::default(),
             dark,
             selection: Vec::new(),
+            selected_tile: None,
             selected_subgraph: None,
             label: None,
             drag: None,
@@ -428,6 +430,7 @@ impl Viewer {
         self.drag = None;
         self.menu_subgraph = None;
         self.selection.clear();
+        self.selected_tile = None;
         self.selected_subgraph = None;
         self.label = None;
         self.history.clear();
@@ -1473,6 +1476,7 @@ impl Render for Viewer {
             None
         };
         let aligned = self.inspection.aligned.is_some();
+        let selected_tile = self.selected_tile;
         let board = self.display_board();
         let ports = self.doc.project.is_some() && !aligned;
         let wire = self.wire;
@@ -1586,6 +1590,7 @@ impl Render for Viewer {
                                     &bounds,
                                     &theme,
                                     &mut BoardPainter {
+                                        selected_tile,
                                         window,
                                         cx,
                                         font: &drawing_font,

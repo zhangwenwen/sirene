@@ -29,6 +29,11 @@ pub enum Item {
 }
 
 pub(crate) enum Change {
+    Removed(
+        usize,
+        Box<crate::project::Graph>,
+        crate::viewer::wires::Wiring,
+    ),
     Links(crate::viewer::wires::Wiring, crate::viewer::wires::Wiring),
     Source(String, String),
     Layout(crate::board::Snapshot, crate::board::Snapshot),
@@ -220,6 +225,7 @@ impl Viewer {
 
     /// Selects `items`; one item also selects its source in the pane (WYSIWY-9).
     pub fn select(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        self.selected_tile = None;
         self.selected_subgraph = None;
         self.wire = None;
         self.selection = items;
@@ -329,6 +335,29 @@ impl Viewer {
             return;
         };
         match &change {
+            Change::Removed(index, graph, wiring) => {
+                let Some(p) = &mut self.doc.project else {
+                    return;
+                };
+                if redo {
+                    if p.active != *index
+                        || p.graphs.get(*index) != Some(graph.as_ref())
+                        || p.graphs.len() < 2
+                    {
+                        self.future.clear();
+                        return;
+                    }
+                    self.detach_tile(window, cx);
+                } else {
+                    if *index > p.graphs.len() {
+                        return;
+                    }
+                    p.graphs.insert(*index, graph.as_ref().clone());
+                    p.active = *index;
+                    wiring.restore(p);
+                    self.refresh_tiles(window, cx);
+                }
+            }
             Change::Source(before, after) => {
                 let (from, to) = if redo {
                     (before, after)
@@ -394,6 +423,7 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.selected_tile = None;
         window.focus(&self.drawing_focus, cx);
         if self.dismiss_alignment(cx) {
             return;
@@ -441,6 +471,11 @@ impl Viewer {
                 return;
             }
             if header {
+                self.select(Vec::new(), cx);
+                if self.doc.project.is_some() {
+                    self.selected_tile = Some(i);
+                    cx.notify();
+                }
                 self.drag = Some(Drag::Tile { last: e.position });
                 return;
             }
@@ -813,6 +848,12 @@ impl Viewer {
         if self.label.is_some() {
             return;
         }
+        if let Some(index) = self.selected_tile.take() {
+            if self.doc.project.as_ref().is_some_and(|p| p.active == index) {
+                self.remove_tile(window, cx);
+            }
+            return;
+        }
         if self.doc.scene_edits() {
             self.sequence_delete(window, cx);
             return;
@@ -841,7 +882,11 @@ impl Viewer {
                 Item::Node(_) => None,
             })
             .collect();
-        let edit = edit::delete(&self.doc.source, &nodes, &edges);
+        let edit = if let Some(id) = &self.selected_subgraph {
+            edit::delete_subgraph(&self.doc.source, id)
+        } else {
+            edit::delete(&self.doc.source, &nodes, &edges)
+        };
         self.select(Vec::new(), cx);
         if let Some(edit) = edit {
             self.apply(edit, window, cx);
@@ -863,6 +908,8 @@ impl Viewer {
         if self.label.is_none()
             && self.drag.is_none()
             && self.wire.is_none()
+            && self.selected_tile.is_none()
+            && self.selected_subgraph.is_none()
             && (self.pop_focus(cx) || self.leave_canvas(window, cx))
         {
             return;

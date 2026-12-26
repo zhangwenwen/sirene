@@ -135,7 +135,12 @@ a line follows the pointer while dragging; releasing on empty space in the drawi
 ## WYSIWY-12 Deleting
 
 Delete (backspace or delete, with the drawing focused) removes the selected nodes and edges
-(WYSIWY-8) and clears the selection.
+(WYSIWY-8) and clears the selection. A selected Mermaid subgraph is removed as one edit,
+including its nested groups, nodes and incident edges. Remaining link styles are renumbered.
+In a project, clicking a tile header explicitly selects the whole object with a heavier outline.
+Delete removes this instance and its project links without a prompt. Merely activating a
+diagram does not select it for removal. Escape clears the selection. The last project object
+is protected and external files are retained. Drawing undo restores the removed object and links.
 
 ## WYSIWY-13 Drawing edits and undo
 

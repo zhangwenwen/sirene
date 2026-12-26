@@ -106,7 +106,11 @@ impl Viewer {
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Delete “{}” from this project?", graph.name),
-            Some("This removes the diagram and its source. This action cannot be undone."),
+            Some(if p.folder() {
+                "Removes this instance and its links. Files remain on disk."
+            } else {
+                "This removes the object and its links from this project."
+            }),
             &["Delete", "Cancel"],
             cx,
         );
@@ -126,24 +130,64 @@ impl Viewer {
                 {
                     return;
                 }
-                let next = if index + 1 < p.graphs.len() {
-                    index + 1
-                } else {
-                    index - 1
-                };
-                v.doc.show_block(next);
-                if let Some(p) = &mut v.doc.project {
-                    p.graphs.remove(index);
-                    v.inspection = Default::default();
-                    p.active = index.min(p.graphs.len() - 1);
-                }
-                v.reset_block(window, cx);
-                let scene = v.scene(window);
-                v.sync_board(window, scene);
-                v.focus_diagram(v.board.active, window, cx);
+                v.remove_tile(window, cx);
             });
         })
         .detach();
+    }
+
+    pub(crate) fn remove_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.doc.project else { return };
+        if p.graphs.len() < 2 {
+            self.refused(
+                "delete",
+                Some("Keep at least one object in the project"),
+                cx,
+            );
+            return;
+        }
+        let change = crate::drawing::Change::Removed(
+            p.active,
+            Box::new(p.graphs[p.active].clone()),
+            wires::Wiring::capture(p),
+        );
+        self.detach_tile(window, cx);
+        self.history.push(change);
+        self.future.clear();
+    }
+
+    pub(crate) fn detach_tile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.doc.project else {
+            return;
+        };
+        let removed = p.graphs.remove(p.active);
+        if let Some(id) = removed.id {
+            for g in &mut p.graphs {
+                g.links.retain(|l| l.target != id);
+            }
+        }
+        p.active = p.active.min(p.graphs.len() - 1);
+        self.refresh_tiles(window, cx);
+    }
+
+    pub(crate) fn refresh_tiles(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.doc.project else { return };
+        self.doc.source = p.graphs[p.active].source.clone();
+        self.doc.reparse();
+        self.board.restyle = true;
+        self.inspection = Default::default();
+        // Undoing the removal returns to the same diagram and its prior edits.
+        let history = std::mem::take(&mut self.history);
+        let future = std::mem::take(&mut self.future);
+        self.reset_block(window, cx);
+        self.history = history;
+        self.future = future;
+        let scene = self.scene(window);
+        self.sync_board(window, scene);
+        self.focus_diagram(self.board.active, window, cx);
+        window.focus(&self.drawing_focus, cx);
+        window.set_window_title(&self.doc.title());
+        cx.notify();
     }
 
     fn toggle_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {

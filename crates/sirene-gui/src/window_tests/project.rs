@@ -963,6 +963,59 @@ fn empty_canvas_menu_places_note_at_pointer(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn backspace_requires_header_selection_and_restores_links(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "delete.sirene",
+        r#"{"version":1,"graphs":[
+        {"id":1,"name":"Model","language":"mermaid","source":"flowchart LR\nA --> B\n","position":[0,0]},
+        {"id":2,"name":"Note","language":"markdown","source":"Hello","position":[490,0],
+        "links":[{"target":1,"kind":"annotation"}]}
+    ]}"#,
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    let graphs = |c: &mut gpui::VisualTestContext| {
+        v.read_with(c, |v, _| v.doc.project.as_ref().unwrap().graphs.clone())
+    };
+    let header = |c: &mut gpui::VisualTestContext| {
+        v.read_with(c, |v, _| {
+            let camera = Board::camera(v.frame(), v.zoom, v.pan);
+            camera.map(v.board.tiles[0].origin) + point(px(32.), px(-15.)) * v.zoom
+        })
+    };
+    let original = graphs(c);
+    let at = header(c);
+    c.simulate_click(at, Modifiers::none());
+    c.simulate_keystrokes("escape backspace");
+    assert_eq!(graphs(c), original);
+    c.simulate_click(at, Modifiers::none());
+    c.simulate_keystrokes("backspace");
+    c.run_until_parked();
+    let remaining = graphs(c);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].name, "Note");
+    assert!(remaining[0].links.is_empty());
+    let at = header(c);
+    c.simulate_click(at, Modifiers::none());
+    c.simulate_keystrokes("backspace");
+    assert_eq!(graphs(c), remaining);
+    c.dispatch_action(crate::Undo);
+    c.run_until_parked();
+    assert_eq!(graphs(c), original);
+    assert_eq!(
+        v.read_with(c, |v, _| (
+            v.future.len(),
+            v.doc.project.as_ref().unwrap().active
+        )),
+        (1, 0)
+    );
+    c.dispatch_action(crate::Redo);
+    c.run_until_parked();
+    assert_eq!(graphs(c), remaining);
+}
+
+#[gpui::test]
 fn create_workspace_opens_fresh_folder_and_keeps_existing_files(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("My Workspace");

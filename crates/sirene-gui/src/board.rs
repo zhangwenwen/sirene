@@ -134,7 +134,12 @@ impl Board {
         theme: &Theme,
         metrics: &mut BoardPainter<'_>,
     ) {
-        let BoardPainter { window, cx, font } = metrics;
+        let BoardPainter {
+            window,
+            cx,
+            font,
+            selected_tile,
+        } = metrics;
         for i in self.order() {
             let tile = &self.tiles[i];
             let bounds = tile.bounds(camera);
@@ -192,7 +197,13 @@ impl Board {
                 bounds,
                 0.,
                 gpui::transparent_black(),
-                if active { 2. } else { 1. },
+                if *selected_tile == Some(i) {
+                    4.
+                } else if active {
+                    2.
+                } else {
+                    1.
+                },
                 border,
                 gpui::BorderStyle::Solid,
             ));
@@ -215,6 +226,7 @@ impl Board {
 }
 
 pub(crate) struct BoardPainter<'a> {
+    pub selected_tile: Option<usize>,
     pub window: &'a mut Window,
     pub cx: &'a mut App,
     pub font: &'a gpui::Font,
