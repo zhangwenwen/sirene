@@ -116,7 +116,9 @@ impl Viewer {
 
     pub(super) fn guide_lines(&self) -> Vec<(P, P)> {
         match &self.drag {
-            Some(Drag::BoxSelect { start: a, at: b }) => {
+            Some(Drag::BoxSelect {
+                start: a, at: b, ..
+            }) => {
                 let c = point(a.x, b.y);
                 let d = point(b.x, a.y);
                 vec![(*a, c), (c, *b), (*b, d), (d, *a)]

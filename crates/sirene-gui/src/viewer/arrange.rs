@@ -336,6 +336,55 @@ impl Viewer {
     }
 }
 
+impl Viewer {
+    pub(crate) fn arrange_selection(
+        &mut self,
+        align_left: Option<bool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = &self.tiles_selected;
+        if ids.len() < 2 {
+            return;
+        }
+        let before = Snapshot::capture(self);
+        let mut positions = before.positions.clone();
+        let mut origin = Pt::new(f32::INFINITY, f32::INFINITY);
+        let mut sizes = vec![];
+        let mut links = vec![];
+        let local: HashMap<_, _> = ids.iter().copied().zip(0..).collect();
+        for (from, &i) in ids.iter().enumerate() {
+            let t = &self.board.tiles[i];
+            origin.x = origin.x.min(t.origin.x);
+            origin.y = origin.y.min(t.origin.y);
+            sizes.push(Pt::new(t.width(), t.scene.height + HEADER));
+            for (j, annotation) in t.connections() {
+                if let Some(&to) = local.get(&j) {
+                    links.push(Connection {
+                        from,
+                        to,
+                        annotation,
+                    });
+                }
+            }
+        }
+        if let Some(left) = align_left {
+            for &i in ids {
+                if left {
+                    positions[i].x = origin.x;
+                } else {
+                    positions[i].y = origin.y;
+                }
+            }
+        } else {
+            for (&i, at) in ids.iter().zip(pack(&sizes, self.frame().size, &links)) {
+                positions[i] = Pt::new(origin.x + at.x, origin.y + at.y);
+            }
+        }
+        self.place_tiles(&positions);
+        self.commit_positions(before, w, cx);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

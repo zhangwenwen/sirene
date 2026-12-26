@@ -141,6 +141,42 @@ fn write_export(
     Ok(missing)
 }
 
+/// Stage complete files and publish without replacing an existing name.
+fn save_unique(dir: &Path, name: &str, format: Format, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let stem: String = name
+        .chars()
+        .take(48)
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if stem.is_empty() { "diagram" } else { &stem };
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(data)?;
+    let mut n = 1;
+    loop {
+        let suffix = if n == 1 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let path = dir.join(format!("{stem}{suffix}.{}", format.extension()));
+        match file.persist_noclobber(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                file = e.file;
+                n += 1;
+            }
+            Err(e) => return Err(e.error),
+        }
+    }
+}
+
 impl Viewer {
     /// The file name an export suggests: the document's, with the format's extension; for a
     /// Markdown file's block, `STEM-N` as `sirene svg FILE.md` names it.
@@ -208,8 +244,14 @@ impl Viewer {
     }
 
     fn render_part(&self, format: Format, scene: &scene::Scene) -> Result<(Vec<u8>, Vec<char>)> {
-        let font = self
-            .config
+        Self::encode_part(&self.config, format, scene)
+    }
+    fn encode_part(
+        config: &crate::settings::Config,
+        format: Format,
+        scene: &scene::Scene,
+    ) -> Result<(Vec<u8>, Vec<char>)> {
+        let font = config
             .diagram_font
             .family
             .as_deref()
@@ -225,7 +267,7 @@ impl Viewer {
                 Vec::new(),
             )),
             Format::Png => {
-                let quality = self.config.png_quality;
+                let quality = config.png_quality;
                 let options =
                     png::Options::new(quality).with_scale(png::fit(scene, quality.scale()));
                 let missing = png::missing_glyphs(scene, font.as_ref());
@@ -238,6 +280,101 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn copy_tiles(&mut self, w: &Window, cx: &mut Context<Self>) {
+        let Some(scene) = self.tile_selection_scene(w) else {
+            self.notice = Some("No objects match the export options".into());
+            cx.notify();
+            return;
+        };
+        self.notice = Some(match self.render_part(Format::Png, &scene) {
+            Ok((bytes, missing)) => {
+                cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+                    ImageFormat::Png,
+                    bytes,
+                )));
+                outcome("Copied selection as PNG".into(), &missing)
+            }
+            Err(e) => e.report(),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn export_tiles_separately(
+        &mut self,
+        format: Format,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = &self.doc.project else {
+            return;
+        };
+        let scenes: Vec<_> = self
+            .selected_bodies(w)
+            .into_iter()
+            .map(|(i, scene)| (project.graphs[i].name.clone(), scene))
+            .collect();
+        if scenes.is_empty() {
+            self.notice = Some("No objects match the export options".into());
+            cx.notify();
+            return;
+        }
+        let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Export Here".into()),
+        });
+        let config = self.config.clone();
+        cx.spawn_in(w, async move |this, cx| {
+            let dir = match crate::dialog_result(chosen.await, "export folder dialog failed") {
+                Ok(Some(paths)) => match paths.into_iter().next() {
+                    Some(p) => p,
+                    None => return,
+                },
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = this.update(cx, |v, cx| v.report_error(e, cx));
+                    return;
+                }
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut missing = Vec::new();
+                    for (index, (name, scene)) in scenes.iter().enumerate() {
+                        let save = || -> Result<Vec<char>> {
+                            let (data, missing) = Self::encode_part(&config, format, scene)?;
+                            save_unique(&dir, name, format, &data).map_err(|e| {
+                                Error::with_source(format!("cannot export {name}"), e)
+                            })?;
+                            Ok(missing)
+                        };
+                        match save() {
+                            Ok(chars) => missing.extend(chars),
+                            Err(e) => {
+                                return format!(
+                                    "Exported {index} of {}. {}",
+                                    scenes.len(),
+                                    e.report()
+                                );
+                            }
+                        }
+                    }
+                    missing.sort_unstable();
+                    missing.dedup();
+                    outcome(
+                        format!("Exported {} files to {}", scenes.len(), dir.display()),
+                        &missing,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.notice = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     pub(crate) fn export_selection(
         &mut self,
         format: Format,
@@ -245,7 +382,14 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let Some(part) = self.selection_scene(w) else {
-            self.notice = Some("Select visible nodes or a subgraph".into());
+            self.notice = Some(
+                if self.tiles_selected.is_empty() {
+                    "Select visible nodes or a subgraph"
+                } else {
+                    "No objects match the export options"
+                }
+                .into(),
+            );
             cx.notify();
             return;
         };
@@ -282,6 +426,14 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Option<PathBuf>> {
+        if !self.tiles_selected.is_empty() {
+            let Some(scene) = self.tile_selection_scene(window) else {
+                self.notice = Some("No objects match the export options".into());
+                cx.notify();
+                return Task::ready(None);
+            };
+            return self.choose_export(format, false, Some(scene), window, cx);
+        }
         self.export_dialog(format, false, window, cx)
     }
 
@@ -366,7 +518,11 @@ impl Viewer {
     }
 
     /// Puts the drawing on the clipboard as a PNG, at normal quality.
-    pub(crate) fn copy_image(&mut self, _: &CopyImage, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn copy_image(&mut self, _: &CopyImage, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.tiles_selected.is_empty() {
+            self.copy_tiles(w, cx);
+            return;
+        }
         self.notice = Some(
             match Format::Png.render_with_font(
                 &self.doc,

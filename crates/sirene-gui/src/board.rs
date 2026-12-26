@@ -25,7 +25,7 @@ pub(crate) struct Tile {
     anchors: std::collections::BTreeMap<String, (Pt, Pt)>,
     object: Option<u64>,
     relations: Vec<crate::project::Link>,
-    card: bool,
+    pub(crate) card: bool,
     folds: std::collections::BTreeMap<String, bool>,
     title: String,
     title_width: f32,
@@ -42,7 +42,7 @@ impl Tile {
     pub(crate) fn width(&self) -> f32 {
         self.scene.width.max(self.title_width).max(132.)
     }
-    fn bounds(&self, camera: &Placement) -> Bounds<Pixels> {
+    pub(crate) fn bounds(&self, camera: &Placement) -> Bounds<Pixels> {
         Bounds::new(
             camera.map(Pt::new(self.origin.x, self.origin.y - HEADER)),
             size(
@@ -139,7 +139,7 @@ impl Board {
             window,
             cx,
             font,
-            selected_tile,
+            tiles_selected,
         } = metrics;
         let config = crate::settings::config(cx);
         paint_canvas(config, camera, clip, theme, window);
@@ -154,7 +154,7 @@ impl Board {
                 continue;
             }
             let active = i == self.active;
-            let border = paint::color(if active {
+            let border = paint::color(if active || tiles_selected.contains(&i) {
                 theme.accent
             } else {
                 theme.cluster_stroke
@@ -211,7 +211,7 @@ impl Board {
                 bounds,
                 0.,
                 gpui::transparent_black(),
-                if *selected_tile == Some(i) {
+                if tiles_selected.contains(&i) {
                     4.
                 } else if active {
                     2.
@@ -296,7 +296,7 @@ fn paint_canvas(
 }
 
 pub(crate) struct BoardPainter<'a> {
-    pub selected_tile: Option<usize>,
+    pub tiles_selected: &'a std::collections::BTreeSet<usize>,
     pub window: &'a mut Window,
     pub cx: &'a mut App,
     pub font: &'a gpui::Font,
@@ -342,23 +342,8 @@ impl Viewer {
         }
         let mut board = self.board.clone();
         for (i, tile) in Rc::make_mut(&mut board.tiles).iter_mut().enumerate() {
-            if recolor {
-                let scene = if let Some(card) = self
-                    .doc
-                    .project
-                    .as_ref()
-                    .and_then(|p| p.graphs.get(i))
-                    .filter(|g| g.card())
-                {
-                    card.preview(metrics, &theme, &self.config)
-                } else {
-                    self.board_diagram(i, &tile.source, tile.lang, &tile.folds, metrics, &theme)
-                };
-                tile.scene = Rc::new(scene);
-            }
-            if clear && !tile.card {
-                let scene = Rc::make_mut(&mut tile.scene);
-                scene.background = scene.background.with_alpha(0);
+            if recolor || (clear && !tile.card) {
+                tile.scene = Rc::new(self.export_body(i, tile, metrics, clear));
             }
         }
         let mut out = board.composite(&theme);
@@ -366,6 +351,120 @@ impl Viewer {
             out.background = out.background.with_alpha(0);
         }
         out
+    }
+
+    fn export_body(
+        &self,
+        i: usize,
+        tile: &Tile,
+        metrics: &impl sirene_core::scene::TextMetrics,
+        clear: bool,
+    ) -> Scene {
+        let theme = self.export_theme();
+        let mut scene = if theme.background != self.theme().background {
+            if let Some(card) = self
+                .doc
+                .project
+                .as_ref()
+                .and_then(|p| p.graphs.get(i))
+                .filter(|g| g.card())
+            {
+                card.preview(metrics, &theme, &self.config)
+            } else {
+                self.board_diagram(i, &tile.source, tile.lang, &tile.folds, metrics, &theme)
+            }
+        } else {
+            (*tile.scene).clone()
+        };
+        if clear && !tile.card {
+            scene.background = scene.background.with_alpha(0);
+        }
+        scene
+    }
+
+    pub(crate) fn selection_transparent(&self) -> bool {
+        self.selection_options.transparent.unwrap_or(
+            self.config.export_background == crate::settings::ExportBackground::Transparent,
+        )
+    }
+
+    pub(crate) fn selected_bodies(&self, w: &Window) -> std::collections::BTreeMap<usize, Scene> {
+        let metrics = Metrics {
+            window: w,
+            font: self.drawing_font(w),
+        };
+        self.tiles_selected
+            .iter()
+            .filter_map(|&i| {
+                let tile = self.board.tiles.get(i)?;
+                if self.selection_options.omit_notes && tile.card {
+                    return None;
+                }
+                Some((
+                    i,
+                    self.export_body(i, tile, &metrics, self.selection_transparent()),
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn tile_selection_scene(&self, w: &Window) -> Option<Scene> {
+        let bodies = self.selected_bodies(w);
+        if bodies.is_empty() {
+            return None;
+        }
+        let theme = self.export_theme();
+        let mut lo = Pt::new(f32::INFINITY, f32::INFINITY);
+        let mut hi = Pt::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut include = |p: Pt| {
+            lo.x = lo.x.min(p.x);
+            lo.y = lo.y.min(p.y);
+            hi.x = hi.x.max(p.x);
+            hi.y = hi.y.max(p.y);
+        };
+        let mut links = Vec::new();
+        for (&i, scene) in &bodies {
+            let tile = &self.board.tiles[i];
+            include(tile.origin);
+            include(Pt::new(
+                tile.origin.x + scene.width,
+                tile.origin.y + scene.height,
+            ));
+            if self.selection_options.omit_links {
+                continue;
+            }
+            for link in &tile.links {
+                let Some(target) = bodies.get(&link.target) else {
+                    continue;
+                };
+                let rel = &tile.relations[link.index];
+                let a = tile.export_endpoint(rel.node.as_deref(), scene);
+                let b = self.board.tiles[link.target]
+                    .export_endpoint(rel.target_node.as_deref(), target);
+                let path = curve::ExportLink::new(a, b, link.annotation, self.board.style);
+                for p in path.bounds() {
+                    include(Pt::new(p.x.into(), p.y.into()));
+                }
+                links.push(path);
+            }
+        }
+        let offset = Pt::new(16. - lo.x, 16. - lo.y);
+        let bg = if self.selection_transparent() {
+            theme.background.with_alpha(0)
+        } else {
+            theme.background
+        };
+        let mut out = Scene::new(hi.x - lo.x + 32., hi.y - lo.y + 32., bg, vec![]);
+        for i in self.board.order() {
+            if let Some(scene) = bodies.get(&i) {
+                let p = self.board.tiles[i].origin;
+                out.append_at(scene, Pt::new(p.x + offset.x, p.y + offset.y));
+            }
+        }
+        for link in links {
+            link.append(&mut out, offset, theme.accent);
+        }
+        Some(out)
     }
 
     pub(crate) fn sync_board(&mut self, window: &Window, active: Rc<Scene>) {
@@ -773,6 +872,17 @@ type Area = Bounds<Pixels>;
 type Screen = Point<Pixels>;
 
 impl Tile {
+    // Editor headers are omitted, so attach unanchored links to the exported body.
+    fn export_endpoint(&self, key: Option<&str>, scene: &Scene) -> Area {
+        let (a, b) = key
+            .and_then(|k| self.anchors.get(k))
+            .copied()
+            .unwrap_or((Pt::default(), Pt::new(scene.width, scene.height)));
+        Bounds::new(
+            point(px(self.origin.x + a.x), px(self.origin.y + a.y)),
+            size(px(b.x - a.x), px(b.y - a.y)),
+        )
+    }
     fn endpoint(&self, key: Option<&str>, camera: &Placement) -> Area {
         let Some(&(a, b)) = key.and_then(|k| self.anchors.get(k)) else {
             return self.bounds(camera);

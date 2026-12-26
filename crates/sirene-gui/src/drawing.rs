@@ -29,6 +29,7 @@ pub enum Item {
 }
 
 pub(crate) enum Change {
+    Batch(Box<crate::viewer::batch::Edit>),
     Title(usize, String, String),
     Removed(
         usize,
@@ -53,7 +54,13 @@ pub(crate) enum Drag {
         start: Point<Pixels>,
         at: Point<Pixels>,
     },
+    BatchMove {
+        start: Point<Pixels>,
+        anchor: usize,
+        before: crate::board::Snapshot,
+    },
     BoxSelect {
+        tiles: bool,
         start: Point<Pixels>,
         at: Point<Pixels>,
     },
@@ -234,7 +241,7 @@ impl Viewer {
 
     /// Selects `items`; one item also selects its source in the pane (WYSIWY-9).
     pub fn select(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
-        self.selected_tile = None;
+        self.tiles_selected.clear();
         self.selected_subgraph = None;
         self.wire = None;
         self.selection = items;
@@ -347,6 +354,12 @@ impl Viewer {
             return;
         };
         match &change {
+            Change::Batch(edit) => {
+                if !self.restore_batch(edit, redo, window, cx) {
+                    self.future.clear();
+                    return;
+                }
+            }
             Change::Title(index, before, after) => {
                 let Some(p) = &mut self.doc.project else {
                     return;
@@ -453,7 +466,6 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_tile = None;
         window.focus(&self.drawing_focus, cx);
         if self.dismiss_alignment(cx) {
             return;
@@ -475,6 +487,13 @@ impl Viewer {
             cx.notify();
             return;
         }
+        if self.batch_press(e, cx) {
+            return;
+        }
+        if !self.tiles_selected.is_empty() {
+            self.tiles_selected.clear();
+            cx.notify();
+        }
         if self.project_press(e.position, false, window, cx) {
             return;
         }
@@ -483,6 +502,7 @@ impl Viewer {
             && self.item_at(e.position, window).is_none()
         {
             self.drag = Some(Drag::BoxSelect {
+                tiles: false,
                 start: e.position,
                 at: e.position,
             });
@@ -508,7 +528,7 @@ impl Viewer {
             if header {
                 self.select(Vec::new(), cx);
                 if self.doc.project.is_some() {
-                    self.selected_tile = Some(i);
+                    self.tiles_selected.insert(i);
                     cx.notify();
                 }
                 self.drag = Some(Drag::Tile {
@@ -659,7 +679,11 @@ impl Viewer {
     }
 
     fn cancel_drag(&mut self) {
-        if let Some(Drag::Move { pan, .. }) = self.drag.take() {
+        let drag = self.drag.take();
+        if let Some(Drag::BatchMove { before, .. }) = &drag {
+            self.place_tiles(&before.positions);
+        }
+        if let Some(Drag::Move { pan, .. }) = drag {
             self.pan = pan;
             self.invalidate_drawing();
         }
@@ -694,6 +718,15 @@ impl Viewer {
             return;
         }
         match &mut self.drag {
+            Some(Drag::BatchMove { start, before, .. }) => {
+                let d = e.position - *start;
+                let mut positions = before.positions.clone();
+                for &i in &self.tiles_selected {
+                    positions[i].x += f32::from(d.x) / self.zoom;
+                    positions[i].y += f32::from(d.y) / self.zoom;
+                }
+                self.place_tiles(&positions);
+            }
             Some(Drag::BoxSelect { at, .. }) => *at = e.position,
             Some(Drag::Move {
                 guides,
@@ -768,7 +801,15 @@ impl Viewer {
             self.finish_wire(node, e.position, window, cx);
             return;
         }
-        if let Some(Drag::BoxSelect { start, .. }) = drag {
+        if let Some(Drag::BatchMove { before, anchor, .. }) = drag {
+            self.finish_batch_move(before, anchor, window, cx);
+            return;
+        }
+        if let Some(Drag::BoxSelect { start, tiles, .. }) = drag {
+            if tiles {
+                self.select_tiles_in(start, e.position, cx);
+                return;
+            }
             self.box_select(start, e.position, window, cx);
             cx.notify();
             return;
@@ -908,10 +949,8 @@ impl Viewer {
         if self.label.is_some() {
             return;
         }
-        if let Some(index) = self.selected_tile.take() {
-            if self.doc.project.as_ref().is_some_and(|p| p.active == index) {
-                self.remove_tile(window, cx);
-            }
+        if !self.tiles_selected.is_empty() {
+            self.delete_selection(window, cx);
             return;
         }
         if self.doc.scene_edits() {
@@ -968,7 +1007,7 @@ impl Viewer {
         if self.label.is_none()
             && self.drag.is_none()
             && self.wire.is_none()
-            && self.selected_tile.is_none()
+            && self.tiles_selected.is_empty()
             && self.selected_subgraph.is_none()
             && (self.pop_focus(cx) || self.leave_canvas(window, cx))
         {

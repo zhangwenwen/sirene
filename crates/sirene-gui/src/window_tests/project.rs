@@ -1412,3 +1412,193 @@ fn canvas_template_and_project_actions_stay_in_the_window(cx: &mut TestAppContex
     assert_eq!(v.read_with(c, |v, _| v.board.tiles.len()), 2);
     assert_eq!(cx.windows().len(), 1);
 }
+
+fn batch_fixture(dir: &std::path::Path) -> Document {
+    Document::open(&write(
+        dir,
+        "batch.sirene",
+        r#"{"version":1,"graphs":[
+      {"id":1,"name":"A","language":"mermaid","source":"flowchart LR\nQ[SelectedModel] --> B\n","position":[0,0],"links":[{"target":3,"kind":"reference"}]},
+      {"id":2,"name":"A","language":"markdown","source":"IncludedNote","width":200,"position":[400,40],"links":[{"target":1,"kind":"annotation"}]},
+      {"id":3,"name":"Outside","language":"mermaid","source":"flowchart LR\nZ[ExcludedModel]\n","position":[0,310],"links":[{"target":2,"kind":"reference"}]}
+    ]}"#,
+    ))
+}
+
+#[gpui::test]
+fn batch_selection_exports_only_internal_links_and_writes_unique_files(cx: &mut TestAppContext) {
+    use crate::export::Format;
+    let dir = tempfile::tempdir().unwrap();
+    let (v, c) = open(cx, batch_fixture(dir.path()));
+    let [a, b] = v.read_with(c, |v, _| {
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        [0, 1].map(|i| camera.map(v.board.tiles[i].origin) + point(px(25.), px(-15.)) * v.zoom)
+    });
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    };
+    c.simulate_click(a, Modifiers::none());
+    c.simulate_click(b, shift);
+    assert_eq!(v.read_with(c, |v, _| v.tiles_selected.len()), 2);
+    c.simulate_click(b, shift);
+    assert_eq!(v.read_with(c, |v, _| v.tiles_selected.len()), 1);
+    c.simulate_click(b, shift);
+    v.update_in(c, |v, w, cx| {
+        assert!(v.project_press(a, true, w, cx));
+        assert_eq!(v.tiles_selected.len(), 2);
+        let all = v.selection_scene(w).unwrap();
+        assert!(all.height < 310.);
+        v.selection_options.omit_links = true;
+        let plain = v.selection_scene(w).unwrap();
+        assert_eq!(plain.elements.len() + 1, all.elements.len());
+        v.selection_options.omit_notes = true;
+        v.selection_options.transparent = Some(true);
+        let just = v.selection_scene(w).unwrap();
+        assert_eq!(just.background.a, 0);
+        assert!(just.width < plain.width);
+        v.selection_options = Default::default();
+        assert!(!v.doc.is_edited());
+    });
+    c.dispatch_action(crate::ExportSvg);
+    c.run_until_parked();
+    let out = dir.path().join("group.svg");
+    let dest = out.clone();
+    cx.simulate_new_path_selection(move |_| Some(dest));
+    c.run_until_parked();
+    let svg = std::fs::read_to_string(out).unwrap();
+    assert!(
+        svg.contains("SelectedModel")
+            && svg.contains("IncludedNote")
+            && !svg.contains("ExcludedModel")
+    );
+    assert!(svg.contains("stroke-dasharray"));
+    c.dispatch_action(crate::CopyImage);
+    c.run_until_parked();
+    assert!(matches!(
+        c.read_from_clipboard().unwrap().entries(),
+        [gpui::ClipboardEntry::Image(_)]
+    ));
+    let old = write(dir.path(), "A.svg", "keep");
+    for format in [Format::Svg, Format::Png] {
+        v.update_in(c, |v, w, cx| v.export_tiles_separately(format, w, cx));
+        c.run_until_parked();
+        let dest = dir.path().to_owned();
+        cx.simulate_path_prompt_response(move |_| Some(vec![dest]));
+        c.run_until_parked();
+    }
+    assert_eq!(std::fs::read_to_string(old).unwrap(), "keep");
+    for (name, label) in [("A-2.svg", "SelectedModel"), ("A-3.svg", "IncludedNote")] {
+        assert!(
+            std::fs::read_to_string(dir.path().join(name))
+                .unwrap()
+                .contains(label)
+        );
+    }
+    for name in ["A.png", "A-2.png"] {
+        assert!(
+            std::fs::read(dir.path().join(name))
+                .unwrap()
+                .starts_with(b"\x89PNG")
+        );
+    }
+}
+
+#[gpui::test]
+fn batch_box_drag_layout_duplicate_delete_and_undo(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (v, c) = open(cx, batch_fixture(dir.path()));
+    let graphs = |c: &mut gpui::VisualTestContext| {
+        v.read_with(c, |v, _| v.doc.project.as_ref().unwrap().graphs.clone())
+    };
+    let original = graphs(c);
+    let [a, b, h] = v.read_with(c, |v, _| {
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        [(-7., -37.), (500., 80.), (25., -15.)]
+            .map(|(x, y)| camera.map(sirene_core::scene::Pt::new(x, y)))
+    });
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    };
+    c.simulate_mouse_down(a, MouseButton::Left, shift);
+    c.simulate_mouse_move(b, MouseButton::Left, shift);
+    c.simulate_mouse_up(b, MouseButton::Left, shift);
+    c.run_until_parked();
+    assert_eq!(v.read_with(c, |v, _| v.tiles_selected.len()), 2);
+    let dest = h + point(px(12.), px(15.));
+    c.simulate_mouse_down(h, MouseButton::Left, Modifiers::none());
+    c.simulate_mouse_move(dest, MouseButton::Left, Modifiers::none());
+    c.simulate_mouse_up(dest, MouseButton::Left, Modifiers::none());
+    c.run_until_parked();
+    let moved = graphs(c);
+    assert_ne!(moved[0].position, original[0].position);
+    assert_eq!(moved[2], original[2]);
+    assert!((moved[1].position[0] - moved[0].position[0] - 400.).abs() < 0.01);
+    c.dispatch_action(crate::Undo);
+    assert_eq!(graphs(c), original);
+    for align in [None, Some(true), Some(false)] {
+        v.update_in(c, |v, w, cx| v.arrange_selection(align, w, cx));
+        let arranged = graphs(c);
+        assert_eq!(arranged[2], original[2]);
+        assert_ne!(arranged, original);
+        c.dispatch_action(crate::Undo);
+        assert_eq!(graphs(c), original);
+    }
+    v.update_in(c, |v, w, cx| v.change_objects(true, w, cx));
+    let copies = graphs(c);
+    assert_eq!(copies.len(), 5);
+    assert_eq!(copies[4].links[0].target, copies[3].id.unwrap());
+    assert!(copies[3].links.is_empty());
+    c.dispatch_action(crate::Undo);
+    assert_eq!(graphs(c), original);
+    c.dispatch_action(crate::Redo);
+    assert_eq!(graphs(c), copies);
+    c.simulate_keystrokes("backspace");
+    c.run_until_parked();
+    assert_eq!(graphs(c), original);
+    c.dispatch_action(crate::Undo);
+    assert_eq!(graphs(c), copies);
+    v.update_in(c, |v, w, cx| {
+        v.tiles_selected = (0..5).collect();
+        v.delete_selection(w, cx);
+        assert_eq!(v.board.tiles.len(), 5);
+        v.tiles_selected = [0, 1].into_iter().collect();
+        v.delete_selection(w, cx);
+    });
+    assert!(graphs(c)[0].links.is_empty());
+    c.dispatch_action(crate::Undo);
+    assert_eq!(graphs(c), copies);
+}
+
+#[gpui::test]
+fn batch_popup_exports_png_and_escape_clears_selection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (v, c) = open(cx, batch_fixture(dir.path()));
+    let [a, b] = v.read_with(c, |v, _| {
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        [0, 1].map(|i| camera.map(v.board.tiles[i].origin) + point(px(25.), px(-15.)) * v.zoom)
+    });
+    let shift = Modifiers {
+        shift: true,
+        ..Modifiers::none()
+    };
+    c.simulate_click(a, shift);
+    c.simulate_click(b, shift);
+    c.run_until_parked();
+    assert!(c.debug_bounds("selection-png").is_some());
+    c.simulate_mouse_down(b, MouseButton::Right, Modifiers::none());
+    c.simulate_mouse_up(b, MouseButton::Right, Modifiers::none());
+    c.run_until_parked();
+    c.simulate_keystrokes("down enter enter");
+    c.run_until_parked();
+    assert!(cx.did_prompt_for_new_path());
+    let path = dir.path().join("batch.png");
+    let dest = path.clone();
+    cx.simulate_new_path_selection(move |_| Some(dest));
+    c.run_until_parked();
+    assert!(std::fs::read(path).unwrap().starts_with(b"\x89PNG"));
+    c.simulate_keystrokes("escape");
+    c.run_until_parked();
+    assert!(v.read_with(c, |v, _| v.tiles_selected.is_empty()));
+}

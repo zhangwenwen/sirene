@@ -149,6 +149,9 @@ impl Viewer {
         }
     }
     pub(crate) fn selection_scene(&mut self, w: &Window) -> Option<Scene> {
+        if !self.tiles_selected.is_empty() {
+            return self.tile_selection_scene(w);
+        }
         if !self.doc.takes_shapes() {
             return None;
         }
@@ -320,8 +323,9 @@ impl Viewer {
     pub(super) fn canvas_tools(&self, cx: &Context<Self>) -> gpui::Div {
         let count = self.selected_nodes().len();
         let edit = self.doc.takes_shapes() && self.doc.read_only().is_none();
-        let export = self.doc.takes_shapes()
-            && (count > 0 || self.selected_subgraph.is_some() || self.focused_group());
+        let export = !self.tiles_selected.is_empty()
+            || self.doc.takes_shapes()
+                && (count > 0 || self.selected_subgraph.is_some() || self.focused_group());
         let panel = div()
             .absolute()
             .bottom(px(10.))
@@ -354,6 +358,27 @@ impl Viewer {
                 cx.notify();
             },
         ));
+        if !self.tiles_selected.is_empty() {
+            footer = footer.child(tool(
+                "clear-tile-selection",
+                format!("{} selected ×", self.tiles_selected.len()),
+                true,
+                cx,
+                |v, w, cx| {
+                    v.select(Vec::new(), cx);
+                    w.focus(&v.drawing_focus, cx);
+                },
+            ));
+            if !self.tools.open {
+                footer = footer
+                    .child(tool("selection-svg", "SVG", true, cx, |v, w, cx| {
+                        v.export_selection(crate::export::Format::Svg, w, cx)
+                    }))
+                    .child(tool("selection-png", "PNG", true, cx, |v, w, cx| {
+                        v.export_selection(crate::export::Format::Png, w, cx)
+                    }));
+            }
+        }
         if self.focused_group() {
             footer = footer.child(tool("focus-home", "All", true, cx, |v, _, cx| {
                 v.clear_focus();

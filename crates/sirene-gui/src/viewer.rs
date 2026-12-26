@@ -1,6 +1,7 @@
 //! A window's document: the source pane beside the drawing (GUISHE-2, WYSIWY-1..6).
 
 mod arrange;
+pub(crate) mod batch;
 mod cards;
 mod folds;
 pub(crate) mod guides;
@@ -83,7 +84,8 @@ pub struct Viewer {
     pub dark: bool,
     /// Selected nodes and edges, in selection order (WYSIWY-9).
     pub selection: Vec<Item>,
-    pub(crate) selected_tile: Option<usize>,
+    pub(crate) tiles_selected: std::collections::BTreeSet<usize>,
+    pub(crate) selection_options: batch::Options,
     pub(crate) selected_subgraph: Option<String>,
     /// The open label field (WYSIWY-10).
     pub label: Option<LabelEdit>,
@@ -297,7 +299,8 @@ impl Viewer {
             pan: Point::default(),
             dark,
             selection: Vec::new(),
-            selected_tile: None,
+            tiles_selected: Default::default(),
+            selection_options: Default::default(),
             selected_subgraph: None,
             label: None,
             drag: None,
@@ -514,7 +517,7 @@ impl Viewer {
         self.drag = None;
         self.menu_subgraph = None;
         self.selection.clear();
-        self.selected_tile = None;
+        self.tiles_selected.clear();
         self.selected_subgraph = None;
         self.label = None;
         self.history.clear();
@@ -1637,7 +1640,7 @@ impl Render for Viewer {
             None
         };
         let aligned = self.inspection.aligned.is_some();
-        let selected_tile = self.selected_tile;
+        let tiles_selected = self.tiles_selected.clone();
         let board = self.display_board();
         let ports = self.doc.project.is_some() && !aligned;
         let wire = self.wire;
@@ -1751,7 +1754,7 @@ impl Render for Viewer {
                                     &bounds,
                                     &theme,
                                     &mut BoardPainter {
-                                        selected_tile,
+                                        tiles_selected: &tiles_selected,
                                         window,
                                         cx,
                                         font: &drawing_font,

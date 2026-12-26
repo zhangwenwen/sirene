@@ -281,7 +281,8 @@ diagrams and a Markdown note. All three share the same camera. Press
 
 Folder projects currently allow 64 MiB of content counting repeated instances.
 A packed file must also fit the 64 MiB file limit after encoding images.
-Canvas SVG and PNG exports omit photo pixels and project relationship lines.
+Full-canvas SVG and PNG exports omit photo pixels and project relationship lines.
+Selection exports can include project links but still omit photo pixels.
 Use the packed project to retain these. Earlier builds with strict schemas
 may reject the new fields.
 
@@ -302,6 +303,31 @@ may reject the new fields.
   position, import files, arrange objects or fit the view. Right-click a
   title bar or a card for the Explorer commands, including duplication,
   linked instances and removal. Card menus also offer width and folding.
+
+### Select and export several objects
+
+1. Click a diagram title, then Shift-click other titles or Markdown cards.
+   Shift-click again to remove one. Shift-drag from blank canvas to add
+   every object touched by the box. Inside a flowchart the same gestures
+   still select nodes.
+2. Check the selected count beside **Canvas**. Click **PNG** or **SVG**
+   there for a cropped image with 16 units of space around the selection.
+   **File > Export** and **Copy Image** also use the selected objects.
+3. Right-click a selected object and open **Export Selection**. Choose
+   **Include Notes** for cards and **Include Connections** for links with
+   both ends in the exported set. **Transparent Background** clears the
+   page and diagram backgrounds, keeping card fills. These switches apply
+   in this window only. Reopen the menu to choose the format.
+4. **Export Individually** writes separate PNG or SVG files in a chosen
+   folder. Duplicate names receive numbered suffixes. Existing files are
+   preserved. Individual files contain only the object body.
+
+Drag one selected header to move the whole group. Right-click a selection
+of two or more for **Align Left**, **Align Top**, **Auto Layout Selection**,
+**Duplicate Selection** or **Delete Selection**. Duplicated objects link to
+their new peers. Backspace and Delete remove selected objects from the
+project, which must retain at least one object. Undo reverses a batch in
+one step. Escape or the selected count clears the selection.
 
 ### Project link curves
 

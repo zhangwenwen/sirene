@@ -10,6 +10,7 @@ type Screen = Point<Pixels>;
 pub(crate) enum CanvasMenu {
     Empty(Pt),
     Object(usize),
+    Selection,
     Wire,
 }
 
@@ -176,6 +177,16 @@ impl Viewer {
             return false;
         }
         let camera = Board::camera(self.frame(), self.zoom, self.pan);
+        if right
+            && !self.tiles_selected.is_empty()
+            && self
+                .board
+                .hit(at, &camera)
+                .is_some_and(|(i, _)| self.tiles_selected.contains(&i))
+        {
+            self.canvas_menu = Some(CanvasMenu::Selection);
+            return true;
+        }
         if !right && let Some(i) = self.board.port_hit(at, &camera) {
             self.show_block(i, w, cx);
             self.select(Vec::new(), cx);
@@ -236,6 +247,7 @@ pub(super) fn menu(
         })
     };
     match target {
+        CanvasMenu::Selection => super::batch::menu(viewer, menu, w, cx),
         CanvasMenu::Wire => menu
             .item(item("Reverse link", |v, w, cx| {
                 v.edit_wire(Edit::Reverse, w, cx)

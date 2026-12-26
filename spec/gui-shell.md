@@ -406,3 +406,15 @@ Allow new diagrams, notes and subdirectories inside directories and moving all
 instances of an active file together. Preserve the previous disk copy and the
 canvas layout. Each workspace file uses the directory hierarchy under its
 managed content root. Reject unsafe names and symlinks at every path level.
+
+## Project canvas selection
+
+Shift-click a header or card to toggle a whole object. Shift-drag from
+empty canvas space adds intersecting tiles. Starting inside a diagram
+keeps node selection. Drag a selected header to move the set as one.
+Escape clears the selection. A selection menu offers alignment, layout,
+duplication, deletion and cropped SVG/PNG or clipboard export. Internal
+project links follow the connection settings. Export options filter notes
+and links and can override transparency without changing global settings.
+Separate exports create unique files. Batch edits undo as a unit and
+cannot remove the last project object.

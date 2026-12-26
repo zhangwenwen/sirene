@@ -21,13 +21,17 @@ impl Style {
     }
 
     pub(super) fn color(self, accent: Hsla) -> Hsla {
-        match self.color {
-            LinkColor::Accent => accent,
-            LinkColor::Blue => gpui::rgb(0x4088f5).into(),
-            LinkColor::Teal => gpui::rgb(0x10a58b).into(),
-            LinkColor::Orange => gpui::rgb(0xe78122).into(),
-            LinkColor::Purple => gpui::rgb(0x9564df).into(),
-        }
+        self.custom_color().map(paint::color).unwrap_or(accent)
+    }
+
+    fn custom_color(self) -> Option<sirene_core::scene::Color> {
+        Some(sirene_core::scene::Color::rgb(match self.color {
+            LinkColor::Accent => return None,
+            LinkColor::Blue => 0x4088f5,
+            LinkColor::Teal => 0x10a58b,
+            LinkColor::Orange => 0xe78122,
+            LinkColor::Purple => 0x9564df,
+        }))
     }
 }
 use gpui::{Bounds, Hsla, PathBuilder, Pixels, Point, Window, point, px};
@@ -196,6 +200,74 @@ pub(super) fn hit(from: Bounds<Pixels>, to: Bounds<Pixels>, p: P, style: Style) 
     }
     false
 }
+pub(super) struct ExportLink {
+    points: [P; 4],
+    note: bool,
+    style: Style,
+}
+
+impl ExportLink {
+    pub(super) fn new(from: Bounds<Pixels>, to: Bounds<Pixels>, note: bool, style: Style) -> Self {
+        Self {
+            points: points(from, to, style.route),
+            note,
+            style,
+        }
+    }
+
+    pub(super) fn bounds(&self) -> [P; 4] {
+        self.points
+    }
+
+    pub(super) fn append(
+        &self,
+        scene: &mut sirene_core::scene::Scene,
+        offset: sirene_core::scene::Pt,
+        accent: sirene_core::scene::Color,
+    ) {
+        use sirene_core::scene::{Element, Owner, Primitive, Pt, Segment, Stroke};
+        let map = |p: P| Pt::new(f32::from(p.x) + offset.x, f32::from(p.y) + offset.y);
+        let [a, c, d, b] = self.points;
+        let len = |p: P| f32::from(p.x).hypot(f32::from(p.y));
+        let span = len(b - a);
+        if span < 1. {
+            return;
+        }
+        let mut segments = vec![Segment::Move(map(a))];
+        match self.style.route {
+            LinkRoute::Curve => segments.push(Segment::Cubic {
+                c1: map(c),
+                c2: map(d),
+                to: map(b),
+            }),
+            LinkRoute::Straight => segments.push(Segment::Line(map(b))),
+            LinkRoute::Elbow => segments.extend([c, d, b].map(|p| Segment::Line(map(p)))),
+        }
+        let mut stroke = Stroke::new(
+            if self.note { 1.7 } else { 2. },
+            self.style.custom_color().unwrap_or(accent),
+        );
+        if self.note && !self.style.solid_notes {
+            let step = (span / 400.).max(10.);
+            stroke.dash = Some((step * 0.56, step * 0.44));
+        }
+        let t = if b == d { b - a } else { b - d };
+        if !self.note && !self.style.hide_arrows && len(t) > 0.01 {
+            let u = t * ((span * 0.35).min(8.) / len(t));
+            let v = point(-u.y, u.x) * 0.5;
+            segments.extend([
+                Segment::Move(map(b - u + v)),
+                Segment::Line(map(b)),
+                Segment::Line(map(b - u - v)),
+            ]);
+        }
+        scene.elements.push(Element::new(
+            Owner::Diagram,
+            Primitive::path(segments, None, Some(stroke)),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
