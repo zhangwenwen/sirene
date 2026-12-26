@@ -158,6 +158,7 @@ fn info_plist() {
             ("io.github.jaemk.sirene.dot", "Default"),
             ("io.github.jaemk.sirene.plantuml", "Default"),
             ("io.github.jaemk.sirene.visio", "Alternate"),
+            ("io.github.jaemk.sirene.project", "Default"),
             ("net.daringfireball.markdown", "Alternate"),
         ])
     );
@@ -205,6 +206,11 @@ fn info_plist() {
                 "io.github.jaemk.sirene.visio".to_owned(),
                 "Visio drawing".to_owned(),
                 exts(&["vsdx"]),
+            ),
+            (
+                "io.github.jaemk.sirene.project".to_owned(),
+                "Sirene project".to_owned(),
+                exts(&["sirene"])
             ),
         ]
     );

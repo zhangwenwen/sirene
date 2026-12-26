@@ -11,11 +11,12 @@ use crate::{APP, DOCUMENT_TYPES, ICON_SVG, LICENSES, context, icon_png, write};
 /// The desktop entry's, icon's, and MIME package's base name.
 pub const NAME: &str = "sirene";
 /// The MIME types of `DOCUMENT_TYPES`, in the same order (LINUXP-3).
-pub const MIME_TYPES: [&str; 4] = [
+pub const MIME_TYPES: [&str; 5] = [
     "text/x-mermaid",
     "text/vnd.graphviz",
     "text/x-plantuml",
     "application/vnd.ms-visio.drawing",
+    "application/x-sirene+json",
 ];
 /// Markdown, which the app also opens (MARKDO-1); shared-mime-info declares it.
 pub const MARKDOWN_MIME: &str = "text/markdown";
@@ -176,7 +177,7 @@ mod tests {
             let d = desktop_entry(executable);
             assert!(
                 d.contains(
-                    "MimeType=text/x-mermaid;text/vnd.graphviz;text/x-plantuml;application/vnd.ms-visio.drawing;text/markdown;\n"
+                    "MimeType=text/x-mermaid;text/vnd.graphviz;text/x-plantuml;application/vnd.ms-visio.drawing;application/x-sirene+json;text/markdown;\n"
                 ),
                 "{d}"
             );

@@ -34,7 +34,7 @@ pub const BUNDLE_ID: &str = "io.github.jaemk.sirene";
 pub const MERMAID_UTI: &str = "io.github.jaemk.sirene.mermaid";
 /// The file types the app declares and opens (MACOSP-3): type identifier, description, and
 /// file name extensions (LANGS-1).
-pub const DOCUMENT_TYPES: [(&str, &str, &[&str]); 4] = [
+pub const DOCUMENT_TYPES: [(&str, &str, &[&str]); 5] = [
     (MERMAID_UTI, "Mermaid diagram", &["mmd", "mermaid"]),
     (
         "io.github.jaemk.sirene.dot",
@@ -47,6 +47,11 @@ pub const DOCUMENT_TYPES: [(&str, &str, &[&str]); 4] = [
         &["puml", "plantuml", "pu", "iuml"],
     ),
     (VISIO_UTI, "Visio drawing", &["vsdx"]),
+    (
+        "io.github.jaemk.sirene.project",
+        "Sirene project",
+        &["sirene"],
+    ),
 ];
 /// The type identifier declared for Visio drawings: a ZIP package opened read-only (VISIO-12),
 /// unlike the text types above.
