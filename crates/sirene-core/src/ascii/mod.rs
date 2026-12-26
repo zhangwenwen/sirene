@@ -112,6 +112,7 @@ pub const CONFIG: Config = Config {
         cluster_main_pad: 1,
         port_inset: 1,
         loop_size: 2,
+        turn: 0,
         loop_inset: 0,
     },
     horizontal: Spacing {
@@ -123,6 +124,7 @@ pub const CONFIG: Config = Config {
         cluster_main_pad: 2,
         port_inset: 1,
         loop_size: 2,
+        turn: 0,
         loop_inset: 0,
     },
 };
