@@ -6,6 +6,11 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The desktop app uses GPUI Kit 1.1 and requires Rust 1.100. PNG rendering uses resvg 0.49.
+- Opening the same file again while its window is being created reuses that window.
+
 ## [0.12.0] - 2026-12-22
 
 ### Changed

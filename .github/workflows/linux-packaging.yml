@@ -15,7 +15,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: "1.99.1"
+  RUSTUP_TOOLCHAIN: "1.100.1"
 
 jobs:
   package:
@@ -42,7 +42,7 @@ jobs:
             squashfs-tools rpm desktop-file-utils
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable, pinned commit
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.1"
           targets: ${{ matrix.arch }}-unknown-linux-gnu
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:

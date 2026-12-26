@@ -1421,7 +1421,7 @@ impl Viewer {
             }
             _ => paths,
         };
-        crate::open_paths(rest, cx);
+        crate::open_paths(rest, cx).detach();
     }
 
     /// Keep the point under the gesture fixed even when the drawing stops fitting

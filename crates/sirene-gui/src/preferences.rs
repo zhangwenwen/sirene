@@ -4,11 +4,11 @@ use gpui::component::button::Button;
 use gpui::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui::component::setting::{
     NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage,
-    Settings as SettingPages,
+    Settings as SettingPages, SettingsState,
 };
 use gpui::component::{ActiveTheme, IndexPath};
 use gpui::{
-    App, AppContext, Axis, Bounds, Context, Entity, IntoElement, Render, SharedString,
+    App, AppContext, Axis, Bounds, Context, Entity, Focusable, IntoElement, Render, SharedString,
     Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use sirene_core::Error;
@@ -63,14 +63,19 @@ impl Target {
 type Families = SelectState<SearchableVec<SharedString>>;
 
 pub struct Preferences {
-    /// Keyboard focus when the window first opens.
-    focus: gpui::FocusHandle,
+    /// The page shown and the search.
+    pages: Entity<SettingsState>,
     /// The font lists, one per [`TARGETS`] entry.
     families: Vec<Entity<Families>>,
     /// Why the settings file could not be opened.
     error: Option<Error>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// Whether the Settings window is being opened, when no window shows it yet.
+#[derive(Default)]
+struct Opening(bool);
+impl gpui::Global for Opening {}
 
 /// Whether `window` is the Settings window.
 fn is_shown_in(window: &Window, cx: &App) -> bool {
@@ -92,6 +97,9 @@ pub fn open(cx: &mut App) {
             return;
         }
     }
+    if std::mem::replace(&mut cx.default_global::<Opening>().0, true) {
+        return;
+    }
     let (w, h) = settings::fit_window(SIZE, crate::screen(cx));
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -110,13 +118,18 @@ pub fn open(cx: &mut App) {
     let opening = gpui::open_window(options, cx, |window, cx| {
         cx.new(|cx| Preferences::new(window, cx))
     });
-    if let Err(e) = opening {
-        let source = e.reallocate_into_boxed_dyn_error_without_backtrace();
-        crate::report_app_error(
-            Error::with_boxed_source("cannot open the Settings window", source),
-            cx,
-        );
-    }
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        cx.update(|cx| {
+            cx.default_global::<Opening>().0 = false;
+            if let Err(e) = opened {
+                let source = e.reallocate_into_boxed_dyn_error_without_backtrace();
+                let error = Error::with_boxed_source("cannot open the Settings window", source);
+                crate::report_app_error(error, cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// Closes the Settings window once no diagram's window is left, so that the app can end.
@@ -435,11 +448,12 @@ impl Preferences {
                 cx.notify();
             }),
         );
-        let focus = cx.focus_handle();
+        let pages = cx.new(|cx| SettingsState::new(window, cx));
         // The keys of the window work once something in it has the keyboard.
+        let focus = pages.focus_handle(cx);
         window.focus(&focus, cx);
         Preferences {
-            focus,
+            pages,
             families,
             error: None,
             _subscriptions: subscriptions,
@@ -452,8 +466,6 @@ impl Preferences {
         self.error = match settings::file_to_edit(cx) {
             Ok(file) => {
                 log::debug!("opening {}", file.display());
-                // GPUI 0.9 leaves the system opener unimplemented on its test platform.
-                #[cfg(not(test))]
                 cx.open_with_system(&file);
                 None
             }
@@ -531,11 +543,11 @@ impl Render for Preferences {
             .into_iter()
             .map(|(title, items)| SettingPage::new(title).group(SettingGroup::new().items(items)));
         let pages = SettingPages::new("settings")
+            .state(&self.pages)
             .sidebar_width(px(180.0))
             .pages(pages);
         div()
             .key_context("Preferences")
-            .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(|_: &About, window, cx| crate::show_about(window, cx))
             .size_full()

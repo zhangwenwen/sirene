@@ -55,6 +55,18 @@ fn text_sizes(viewer: &Entity<Viewer>, vcx: &mut VisualTestContext) -> Vec<f32> 
     })
 }
 
+#[gpui::test]
+fn simultaneous_settings_requests_share_one_window(cx: &mut TestAppContext) {
+    let (_viewer, _vcx) = open(cx, Document::untitled());
+    cx.update(|cx| {
+        crate::preferences::open(cx);
+        crate::preferences::open(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.update(shown).is_some());
+    assert_eq!(cx.windows().len(), 2);
+}
+
 /// There is one Settings window. It closes by its keys, and with the last diagram.
 #[gpui::test]
 fn the_window_opens_once_and_closes_with_the_last_diagram(cx: &mut TestAppContext) {
@@ -170,6 +182,7 @@ fn opens_the_settings_file(cx: &mut TestAppContext) {
         .expect("the button is shown");
     scx.simulate_click(button.center(), Modifiers::none());
     scx.run_until_parked();
+    assert_eq!(cx.opened_path().as_ref(), Some(&files.settings));
     let written = std::fs::read_to_string(&files.settings).unwrap();
     assert_eq!(written, Config::template());
     assert_eq!(view.read_with(scx, |v, cx| v.problems(cx)), [""; 0]);

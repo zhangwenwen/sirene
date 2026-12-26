@@ -16,6 +16,10 @@ status table.
 
 ## Building
 
+The desktop editor uses GPUI Kit 1.1. The app requires Rust 1.100 or later.
+The repository pins Rust 1.100.1 for development. The standalone
+`sirene-core` crate retains its Rust 1.92 minimum.
+
 ```
 cargo build                                  # with the editor
 cargo build -p sirene --no-default-features  # the command line only
