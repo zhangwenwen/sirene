@@ -10,7 +10,7 @@ The app window (`crates/sirene-gui`): one window per diagram file. Tests:
 when there are none. The welcome screen offers New Workspace, New Project,
 Open and recently opened .sirene projects in recency order. Show the enclosing
 folder name for project.sirene and the full path for each entry. Cancelling a
-dialog leaves the welcome screen in place. File > New opens a scratch diagram.
+dialog leaves the welcome screen in place. File > New Flowchart opens a scratch diagram.
 Platform file-open requests (`file://` URLs from Finder) reuse the welcome
 window when present. A URL naming a host other than `localhost` is ignored. A file that a window
 already shows (compared after resolving links and `..`) brings that window forward instead of
@@ -53,7 +53,7 @@ ems a character of text) lies wholly outside the drawing area is skipped.
 | ActualSize | secondary-0 | 100%, no pan |
 | FitWindow | secondary-9 | zoom so the drawing fits, no pan |
 | Reload | secondary-r | re-read the file, asking first when there are unsaved edits; nothing for Untitled (WYSIWY-5) |
-| New | secondary-n | add a flowchart to the project or open a standalone document (WYSIWY-7) |
+| New Flowchart | secondary-n | add a flowchart to the project or open a standalone document (WYSIWY-7) |
 | New Directory | menu | add a directory in the current project |
 | New Workspace | secondary-alt-shift-n | create a new folder with a project.sirene manifest and separate content files |
 | New Project | secondary-alt-n | create a standalone file, appending .sirene if absent |
@@ -97,7 +97,7 @@ ems a character of text) lies wholly outside the drawing area is skipped.
 | OpenDocs, OpenKeys, ReportIssue | (menu) | open the docs, the keys page, or the issue tracker (GUISHE-15) |
 | Hide, HideOthers, ShowAll | cmd-h, cmd-alt-h, (menu) | hide sirene, hide the other apps, show them (macOS only) |
 
-The same actions are in the app menus (sirene, File, Edit, View, Help; GUISHE-12). The window is built on GPUI Kit
+The same actions are in the app menus (sirene, File, Edit, Project, View, Help; GUISHE-12). The window is built on GPUI Kit
 (`gpui-kit`: gpui-pre, gpui-base, gpui-component), whose light or dark theme follows GUISHE-6.
 
 ## GUISHE-6 Appearance
@@ -324,6 +324,16 @@ the current project, welcome or unedited Untitled window, and add its manifest
 or file to Recents. For an edited project, request confirmation after the path
 is chosen and before creating anything. A cancelled or failed save leaves the
 current project open. New Diagram also reuses the welcome window.
+
+### Project menus
+
+File and the popups on the project root, a directory, an item and empty canvas
+share the same ordered creation commands and template groups. A popup targets
+the clicked root, directory, item directory or canvas position. Ignore stale
+targets after switching documents or removing the target. The Project menu
+acts on the active item for rename, duplicate, delete and subgraph operations.
+Arrange All Diagrams operates on the board. File > Import Files copies content
+into the current project.
 
 ### Explorer directories
 

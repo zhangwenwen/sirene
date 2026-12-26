@@ -19,7 +19,7 @@ sirene diagram.mmd           # open it in the editor
 ```
 
 `sirene` with no file shows recent projects and shortcuts to create or open a project.
-Use **File > New** for a standalone starter flowchart.
+Use **File > New Flowchart** for a standalone starter flowchart.
 
 ## In the editor
 

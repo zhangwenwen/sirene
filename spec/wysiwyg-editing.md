@@ -62,7 +62,7 @@ first Cancel.
 
 ## WYSIWY-7 New documents
 
-In an open project or workspace, **File > New** (secondary-n) adds a flowchart
+In an open project or workspace, **File > New Flowchart** (secondary-n) adds a flowchart
 to the current canvas. **File > New Diagram** adds a template from Mermaid,
 PlantUML or Graphviz DOT. Type a title and press Enter. New diagrams and
 Markdown cards follow the active item's directory. Right-click a directory
@@ -71,7 +71,7 @@ to choose a different destination. Save the project to persist the new items.
 Outside a project, a template opens as a standalone document. Save As
 suggests `.mmd`, `.puml` or `.dot` according to the language.
 
-Outside a project, New (secondary-n) opens an Untitled document whose
+Outside a project, New Flowchart (secondary-n) opens an Untitled document whose
 text is a starter flowchart: `flowchart TD` and one `A --> B` edge. Open (GUISHE-5) shows its
 first file in such a window while it is not edited.
 

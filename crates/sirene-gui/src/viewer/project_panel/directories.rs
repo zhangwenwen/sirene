@@ -7,7 +7,12 @@ impl Viewer {
         self.directory_prompt("", w, cx);
     }
 
-    fn directory_prompt(&mut self, parent: &str, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn directory_prompt(
+        &mut self,
+        parent: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.doc.project.is_none() {
             self.notice = Some("Open a workspace or project to add a directory".into());
             cx.notify();
@@ -60,16 +65,6 @@ impl Viewer {
         self.explorer.directory_input = Some((input.clone(), sub));
         cx.defer_in(w, move |_, w, cx| input.update(cx, |s, cx| s.focus(w, cx)));
         cx.notify();
-    }
-
-    fn file_in_directory(&mut self, dir: &str, note: bool, w: &mut Window, cx: &mut Context<Self>) {
-        self.explorer.expand_path(dir);
-        self.explorer.filter = None;
-        if note {
-            self.new_note_in(Some(dir), w, cx)
-        } else {
-            self.new_diagram(crate::document::STARTER, Some(dir), w, cx);
-        }
     }
 
     fn remove_empty_directory(&mut self, dir: &str, w: &mut Window, cx: &mut Context<Self>) {
@@ -149,7 +144,7 @@ pub(super) fn directory_menu(
     dir: String,
     path: Option<std::path::PathBuf>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
-    move |menu, _, _| {
+    move |menu, w, cx| {
         let item =
             |label: &'static str, run: fn(&mut Viewer, &str, &mut Window, &mut Context<Viewer>)| {
                 let viewer = viewer.clone();
@@ -168,18 +163,19 @@ pub(super) fn directory_menu(
                     });
                 })
             };
-        menu.item(item("New Directory…", Viewer::directory_prompt))
-            .item(item("New Flowchart", |v, d, w, cx| {
-                v.file_in_directory(d, false, w, cx)
-            }))
-            .item(item("New Markdown card", |v, d, w, cx| {
-                v.file_in_directory(d, true, w, cx)
-            }))
-            .separator()
-            .item(item("Move active file here", Viewer::move_active_to))
-            .item(item(
-                "Remove empty directory",
-                Viewer::remove_empty_directory,
-            ))
+        creation_menu(
+            menu,
+            viewer.clone(),
+            Destination::Directory(dir.clone()),
+            path.clone(),
+            w,
+            cx,
+        )
+        .separator()
+        .item(item("Move active file here", Viewer::move_active_to))
+        .item(item(
+            "Remove empty directory",
+            Viewer::remove_empty_directory,
+        ))
     }
 }

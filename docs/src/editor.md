@@ -7,7 +7,7 @@ opens these docs or the issue tracker, and sirene > About sirene shows the versi
 
 ## Starting Sirene
 
-In an open project or workspace, **File > New** (secondary-n) adds a flowchart
+In an open project or workspace, **File > New Flowchart** (secondary-n) adds a flowchart
 to the current canvas. **File > New Diagram** adds a template from Mermaid,
 PlantUML or Graphviz DOT. Type a title and press Enter. In full-screen mode,
 the new diagram receives focus and the canvas stays full-screen. New diagrams and
@@ -21,7 +21,7 @@ Launch Sirene without a file to see **Recent Projects**. Click a project
 to resume it. Workspaces named `project.sirene` show their parent folder
 name and path. Choose **New Workspace** for a folder, **New Project** for
 a single file, or **Open** to browse. **File > Open Recent** also lists
-individual diagrams. Outside a project, **File > New** creates a scratch diagram.
+individual diagrams. Outside a project, **File > New Flowchart** creates a scratch diagram.
 Opening a file directly goes straight to the editor.
 
 ## Source and drawing
@@ -218,6 +218,17 @@ buttons. In an existing project, right-click its root for the same commands.
 
 ### Organize the current project
 
+The **File** menu and project right-click menus offer **New Flowchart**,
+**New Diagram**, **New Markdown Card** and **New Directory**. For example,
+right-click a directory and choose **New Diagram > Sequence** to put a
+sequence diagram there. Right-click a diagram title to create a sibling,
+or right-click empty canvas space to place a diagram or card at the pointer.
+
+The **Project** menu acts on the active diagram. Use it to rename, duplicate
+or delete the diagram, lay out its subgraphs, or fold and expand them.
+**Arrange All Diagrams** lays out the whole canvas. To work on another
+diagram, right-click its title or its row in the explorer.
+
 **New Workspace** and **New Project** open independent canvases. To organize
 the current canvas, use **File > New Directory**, the folder button next to
 **Links**, or right-click the project root. Type one name and press Enter.
@@ -249,7 +260,7 @@ diagrams and a Markdown note. All three share the same camera. Press
    to move it. Right-click its Explorer row to collapse, expand or resize it.
    Headings, lists and code fences have lightweight previews. Very long
    notes show a bounded preview and remain complete in the editor.
-3. Right-click the project name and choose **Import files** to copy files
+3. Right-click the project name and choose **Import Files** to copy files
    onto the board. Save to persist them. Later edits to the original imports
    do not change the copies. Use **Add linked instance** on an item for a
    second view of shared content, or **Duplicate Diagram** for a separate copy.

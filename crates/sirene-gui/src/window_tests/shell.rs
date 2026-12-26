@@ -92,7 +92,7 @@ fn about_and_help(cx: &mut TestAppContext) {
             .map(|m| m.name.to_string())
             .collect()
     });
-    assert_eq!(menus, ["sirene", "File", "Edit", "View", "Help"]);
+    assert_eq!(menus, ["sirene", "File", "Edit", "Project", "View", "Help"]);
     assert!(crate::DOCS_URL.starts_with("https://"));
     assert!(crate::KEYS_URL.starts_with(crate::DOCS_URL));
 }

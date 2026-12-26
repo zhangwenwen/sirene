@@ -3,6 +3,38 @@
 /// A document to start from: its name in the menu, and its text.
 pub(crate) type Starter = (&'static str, &'static str);
 
+/// Ordered creation commands for the File menu and project popups.
+#[derive(Clone, Copy)]
+pub(crate) enum Creation {
+    Flowchart,
+    Templates,
+    Card,
+    Directory,
+}
+
+pub(crate) const CREATION: [(&str, Creation); 4] = [
+    ("New Flowchart", Creation::Flowchart),
+    ("New Diagram", Creation::Templates),
+    ("New Markdown Card", Creation::Card),
+    ("New Directory...", Creation::Directory),
+];
+
+/// Both the File menu and project popups use these groups and their order.
+pub(crate) enum Entry {
+    Example(Starter),
+    Group(&'static str, &'static [Starter]),
+    Separator,
+}
+
+pub(crate) fn entries() -> impl Iterator<Item = Entry> {
+    MERMAID.iter().copied().map(Entry::Example).chain([
+        Entry::Group("More Mermaid", MORE_MERMAID),
+        Entry::Separator,
+        Entry::Group("PlantUML", PLANTUML),
+        Entry::Example(DOT),
+    ])
+}
+
 /// The Mermaid types used most.
 pub(crate) const MERMAID: &[Starter] = &[
     (

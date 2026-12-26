@@ -47,7 +47,7 @@ use gpui::component::input as text;
 use navigation::{PAN_FAR, PAN_STEP};
 use settings::{Appearance, Settings};
 use sirene_core::flowchart::{Arrow, Direction, Shape, Stroke};
-use starters::Starter;
+use starters::{Creation, Entry};
 use viewer::Viewer;
 
 /// Turns a platform dialog's nested result into an explicit cancel, choice, or error.
@@ -99,7 +99,7 @@ mod action {
             FitWindow,
             /// Re-read the file now, dropping unsaved edits.
             Reload,
-            /// Open a window with a new document.
+            /// Add a flowchart to the current project or open a standalone document.
             New,
             /// Start a project with separate diagram and note files.
             NewWorkspace,
@@ -116,6 +116,12 @@ mod action {
             SaveProjectAs,
             SaveFolder,
             NewCard,
+            ImportFiles,
+            RenameDiagram,
+            DuplicateDiagram,
+            DeleteDiagram,
+            FoldAll,
+            ExpandAll,
             /// Show or hide the source pane.
             ToggleSource,
             /// Show or hide the project sidebar.
@@ -456,17 +462,18 @@ pub(crate) fn key_bindings() -> Vec<KeyBinding> {
 
 /// A small document of each diagram type to start from. The types less used are in submenus of
 /// their own, which keeps each short enough to show whole.
-fn new_menu() -> Menu {
-    let item = |(name, source): &Starter| MenuItem::action(*name, NewDiagram { source });
-    let items = |starters: &[Starter]| starters.iter().map(item).collect();
-    let mut all: Vec<MenuItem> = items(starters::MERMAID);
-    all.extend([
-        MenuItem::submenu(menu("More Mermaid", items(starters::MORE_MERMAID))),
-        MenuItem::separator(),
-        MenuItem::submenu(menu("PlantUML", items(starters::PLANTUML))),
-        item(&starters::DOT),
-    ]);
-    menu("New Diagram", all)
+fn new_menu(title: &str) -> Menu {
+    let item = |(name, source)| MenuItem::action(name, NewDiagram { source });
+    let all = starters::entries()
+        .map(|entry| match entry {
+            Entry::Example(starter) => item(starter),
+            Entry::Group(title, group) => {
+                MenuItem::submenu(menu(title, group.iter().copied().map(item).collect()))
+            }
+            Entry::Separator => MenuItem::separator(),
+        })
+        .collect();
+    menu(title, all)
 }
 
 fn menu(name: &str, items: Vec<MenuItem>) -> Menu {
@@ -500,32 +507,34 @@ pub(crate) fn menus(recent: &[PathBuf]) -> Vec<Menu> {
         ]);
     }
     app.push(MenuItem::action("Quit sirene", Quit));
+    let mut file = Vec::from(starters::CREATION.map(|(name, command)| match command {
+        Creation::Flowchart => MenuItem::action(name, New),
+        Creation::Templates => MenuItem::submenu(new_menu(name)),
+        Creation::Card => MenuItem::action(name, NewCard),
+        Creation::Directory => MenuItem::action(name, NewDirectory),
+    }));
+    file.extend([
+        MenuItem::separator(),
+        MenuItem::action("New Workspace...", NewWorkspace),
+        MenuItem::action("New Project...", NewProject),
+        MenuItem::action("Open...", Open),
+        MenuItem::action("Import Files...", ImportFiles),
+        MenuItem::submenu(menu("Open Recent", recent)),
+        MenuItem::separator(),
+        MenuItem::action("Save", Save),
+        MenuItem::action("Save As...", SaveAs),
+        MenuItem::action("Save Project As...", SaveProjectAs),
+        MenuItem::action("Save as Folder Project...", SaveFolder),
+        MenuItem::action("Reload", Reload),
+        MenuItem::separator(),
+        MenuItem::action("Export as PNG...", ExportPng),
+        MenuItem::action("Export as SVG...", ExportSvg),
+        MenuItem::separator(),
+        MenuItem::action("Close Window", CloseWindow),
+    ]);
     vec![
         menu("sirene", app),
-        menu(
-            "File",
-            vec![
-                MenuItem::action("New", New),
-                MenuItem::submenu(new_menu()),
-                MenuItem::action("New Workspace...", NewWorkspace),
-                MenuItem::action("New Project...", NewProject),
-                MenuItem::action("New Directory...", NewDirectory),
-                MenuItem::action("Open...", Open),
-                MenuItem::submenu(menu("Open Recent", recent)),
-                MenuItem::separator(),
-                MenuItem::action("Save", Save),
-                MenuItem::action("Save As...", SaveAs),
-                MenuItem::action("Save Project As...", SaveProjectAs),
-                MenuItem::action("Save as Folder Project...", SaveFolder),
-                MenuItem::action("New Markdown Card", NewCard),
-                MenuItem::action("Reload", Reload),
-                MenuItem::separator(),
-                MenuItem::action("Export as PNG...", ExportPng),
-                MenuItem::action("Export as SVG...", ExportSvg),
-                MenuItem::separator(),
-                MenuItem::action("Close Window", CloseWindow),
-            ],
-        ),
+        menu("File", file),
         menu(
             "Edit",
             vec![
@@ -554,6 +563,20 @@ pub(crate) fn menus(recent: &[PathBuf]) -> Vec<Menu> {
                 MenuItem::action("Select Next Node", SelectNext),
                 MenuItem::action("Select Previous Node", SelectPrevious),
                 MenuItem::action("Deselect", Deselect),
+            ],
+        ),
+        menu(
+            "Project",
+            vec![
+                MenuItem::action("Rename Diagram...", RenameDiagram),
+                MenuItem::action("Duplicate Diagram", DuplicateDiagram),
+                MenuItem::action("Delete Diagram...", DeleteDiagram),
+                MenuItem::separator(),
+                MenuItem::action("Layout Subgraphs", crate::menu::LayoutGroups),
+                MenuItem::action("Fold All", FoldAll),
+                MenuItem::action("Expand All", ExpandAll),
+                MenuItem::separator(),
+                MenuItem::action("Arrange All Diagrams", crate::menu::ArrangeDiagrams),
             ],
         ),
         menu(
@@ -1147,10 +1170,10 @@ mod tests {
         let mac = if cfg!(target_os = "macos") { 3 } else { 0 };
         let templates =
             starters::MERMAID.len() + starters::MORE_MERMAID.len() + starters::PLANTUML.len() + 1;
-        assert_eq!(all(&[]).len(), 61 + mac + templates);
+        assert_eq!(all(&[]).len(), 69 + mac + templates);
         let recent = [PathBuf::from("/a.mmd"), PathBuf::from("/b/c.mmd")];
         let names = all(&recent);
-        assert_eq!(names.len(), 63 + mac + templates);
+        assert_eq!(names.len(), 71 + mac + templates);
         assert!(names.contains(&"/b/c.mmd".to_owned()));
         assert_eq!(key_bindings().len(), 49 + mac / 3 * 2);
     }

@@ -373,8 +373,16 @@ fn explorer_context_commands_target_the_clicked_row(cx: &mut TestAppContext) {
     v.read_with(cx, |v, _| {
         assert_ne!(v.inspected_board().tiles[1].scene, v.board.tiles[1].scene)
     });
-    pick(cx, "project-row-0", "down down down down down enter");
-    pick(cx, "project-row-1", "down down down down down enter");
+    pick(
+        cx,
+        "project-row-0",
+        "down down down down down down down down enter",
+    );
+    pick(
+        cx,
+        "project-row-1",
+        "down down down down down down down down enter",
+    );
     assert!(cx.debug_bounds("align-diff").is_some());
     pick(cx, "project-row-0", "up enter");
     assert!(cx.has_pending_prompt());
@@ -954,7 +962,7 @@ fn empty_canvas_menu_places_note_at_pointer(cx: &mut TestAppContext) {
     c.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
     c.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     c.run_until_parked();
-    c.simulate_keystrokes("down enter");
+    c.simulate_keystrokes("down down down enter");
     c.run_until_parked();
     v.read_with(c, |v, _| {
         assert_eq!(v.board.tiles.len(), 2);
@@ -1153,7 +1161,7 @@ fn new_directory_organizes_workspace_and_packed_project(cx: &mut TestAppContext)
     c.simulate_keystrokes("enter");
     c.run_until_parked();
     assert!(v.read_with(c, |v, _| v.doc.is_edited()));
-    pick(c, "directory-论文", "down enter");
+    pick(c, "directory-论文", "down down down down enter");
     c.simulate_input("方法");
     c.simulate_keystrokes("enter");
     c.run_until_parked();
@@ -1165,7 +1173,7 @@ fn new_directory_organizes_workspace_and_packed_project(cx: &mut TestAppContext)
     assert!(c.debug_bounds("directory-论文/方法").is_none());
     canvas_click(c, "directory-论文");
     canvas_click(c, "project-row-0");
-    pick(c, "directory-论文", "down down down down enter");
+    pick(c, "directory-论文", "down down down down down enter");
     c.dispatch_action(Save);
     c.run_until_parked();
     assert!(!v.read_with(c, |v, _| v.doc.is_edited()));
@@ -1316,5 +1324,91 @@ fn new_project_and_workspace_reuse_the_project_window(cx: &mut TestAppContext) {
         v.read_with(c, |v, _| v.doc.path.clone()),
         Some(folder.join("project.sirene"))
     );
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[gpui::test]
+fn template_popups_use_the_clicked_destination(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = crate::workspace::create(tmp.path().join("test"), true).unwrap();
+    let mut doc = Document::open(&path);
+    doc.project
+        .as_mut()
+        .unwrap()
+        .directories
+        .insert("Research".into());
+    let (v, c) = open(cx, doc);
+    let pick = |c: &mut gpui::VisualTestContext, id: &'static str, keys: &str| {
+        let at = c.debug_bounds(id).unwrap().center();
+        c.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        c.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        c.run_until_parked();
+        c.simulate_keystrokes(keys);
+        c.run_until_parked();
+        c.simulate_keystrokes("enter");
+        c.run_until_parked();
+    };
+    // New Diagram > Sequence
+    pick(c, "directory-Research", "down down enter down enter");
+    assert_eq!(source(&v, c), crate::starters::MERMAID[1].1);
+    // New Diagram > Graphviz DOT, even with a nested diagram active.
+    pick(c, "project-root", "down down enter up enter");
+    assert_eq!(source(&v, c), crate::starters::DOT.1);
+    // New Diagram > PlantUML > first example on a non-active row.
+    pick(
+        c,
+        "project-row-1",
+        "down down down down down enter up up enter enter",
+    );
+    assert_eq!(source(&v, c), crate::starters::PLANTUML[0].1);
+    c.dispatch_action(Save);
+    c.run_until_parked();
+    let p = Document::open(&path).project.unwrap();
+    assert_eq!(p.graphs.len(), 4);
+    assert_eq!(p.graphs[1].directory(), "Research");
+    assert_eq!(p.graphs[2].directory(), "");
+    assert_eq!(p.graphs[3].directory(), "Research");
+    assert!(p.graphs[3].file.as_ref().unwrap().ends_with(".puml"));
+    assert_eq!(cx.windows().len(), 1);
+}
+
+#[gpui::test]
+fn canvas_template_and_project_actions_stay_in_the_window(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = crate::workspace::create(tmp.path().join("canvas"), false).unwrap();
+    let (v, c) = open(cx, Document::open(&path));
+    let at = v.read_with(c, |v, _| v.frame().center() + point(px(180.), px(140.)));
+    c.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    c.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    c.run_until_parked();
+    c.simulate_keystrokes("down down enter up enter");
+    c.run_until_parked();
+    assert_eq!(source(&v, c), crate::starters::DOT.1);
+    v.read_with(c, |v, _| {
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        let mut pt = v.board.tiles[1].origin;
+        pt.y -= crate::board::HEADER;
+        let d = camera.map(pt) - at;
+        assert!(d.x.abs() < px(1.) && d.y.abs() < px(1.));
+    });
+    c.dispatch_action(crate::DuplicateDiagram);
+    c.run_until_parked();
+    c.simulate_keystrokes("enter");
+    c.run_until_parked();
+    c.dispatch_action(crate::RenameDiagram);
+    c.run_until_parked();
+    c.simulate_input("Branch");
+    c.simulate_keystrokes("enter");
+    c.run_until_parked();
+    v.read_with(c, |v, _| {
+        let p = v.doc.project.as_ref().unwrap();
+        assert_eq!(p.graphs[2].name, "Branch");
+        assert_eq!(p.graphs[2].source, p.graphs[1].source);
+    });
+    c.dispatch_action(crate::DeleteDiagram);
+    c.run_until_parked();
+    c.simulate_prompt_answer("Delete");
+    c.run_until_parked();
+    assert_eq!(v.read_with(c, |v, _| v.board.tiles.len()), 2);
     assert_eq!(cx.windows().len(), 1);
 }

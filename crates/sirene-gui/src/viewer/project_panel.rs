@@ -2,6 +2,8 @@
 use super::*;
 use crate::ToggleProject;
 mod context;
+mod creation;
+pub(super) use creation::{Destination, creation_menu};
 mod directories;
 pub(super) use context::explorer_menu;
 use context::outline_menu;
@@ -93,7 +95,7 @@ impl Viewer {
         cx.notify();
     }
 
-    fn remove_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn remove_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.doc.project else {
             return;
         };
@@ -980,7 +982,7 @@ impl Viewer {
         rows
     }
 
-    fn fold_all(&mut self, closed: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn fold_all(&mut self, closed: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &mut self.doc.project else {
             return;
         };

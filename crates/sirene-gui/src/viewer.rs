@@ -461,6 +461,7 @@ impl Viewer {
     }
 
     pub(crate) fn rename_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_canvas(window, cx);
         let Some(p) = &self.doc.project else {
             return;
         };
@@ -1851,7 +1852,29 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::save_action))
             .on_action(cx.listener(Self::save_as_action))
             .when(self.doc.project.is_some(), |d| {
-                d.on_action(cx.listener(|v, _: &crate::New, w, cx| v.new_flowchart(w, cx)))
+                d.on_action(cx.listener(|v, _: &crate::ImportFiles, w, cx| v.import_objects(w, cx)))
+                    .on_action(
+                        cx.listener(|v, _: &crate::RenameDiagram, w, cx| v.rename_diagram(w, cx)),
+                    )
+                    .on_action(cx.listener(|v, _: &crate::DuplicateDiagram, w, cx| {
+                        v.duplicate_diagram(w, cx)
+                    }))
+                    .when(self.board.tiles.len() > 1, |d| {
+                        d.on_action(
+                            cx.listener(|v, _: &crate::DeleteDiagram, w, cx| {
+                                v.remove_diagram(w, cx)
+                            }),
+                        )
+                    })
+                    .when(!self.doc.chart.subgraphs.is_empty(), |d| {
+                        d.on_action(
+                            cx.listener(|v, _: &crate::FoldAll, w, cx| v.fold_all(true, w, cx)),
+                        )
+                        .on_action(
+                            cx.listener(|v, _: &crate::ExpandAll, w, cx| v.fold_all(false, w, cx)),
+                        )
+                    })
+                    .on_action(cx.listener(|v, _: &crate::New, w, cx| v.new_flowchart(w, cx)))
                     .on_action(cx.listener(|v, a: &crate::NewDiagram, w, cx| {
                         v.new_diagram(a.source, None, w, cx)
                     }))

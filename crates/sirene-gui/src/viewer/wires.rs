@@ -251,35 +251,24 @@ pub(super) fn menu(
             super::project_panel::explorer_menu(viewer.clone(), Some(i))(menu, w, cx)
         }
         CanvasMenu::Empty(pos) => {
-            let create = |label: &'static str, note: bool| {
-                let weak = viewer.clone();
-                PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                    let _ = weak.update(cx, |v, cx| {
-                        let Some(p) = &v.doc.project else { return };
-                        let mut g = crate::project::Graph::new(
-                            p.graphs.len(),
-                            crate::document::STARTER,
-                            sirene_core::diagram::Lang::Mermaid,
-                            [pos.x, pos.y],
-                        );
-                        if note {
-                            g.source.clear();
-                            g.name = format!("Note {}", p.graphs.len() + 1);
-                            g.language = "markdown".into();
-                        }
-                        v.place_object(g, false, None, w, cx);
-                        if note {
-                            v.edit_card(w, cx);
-                        }
-                    });
-                })
+            let Some(entity) = viewer.upgrade() else {
+                return menu;
             };
-            menu.item(create("New Markdown card here", true))
-                .item(create("New flowchart here", false))
-                .item(item("Import files…", Viewer::import_objects))
-                .separator()
-                .item(item("Arrange all", Viewer::arrange_board))
-                .item(item("Fit all", |v, w, cx| v.fit_window(&FitWindow, w, cx)))
+            let path = entity.read(cx).doc.path.clone();
+            super::project_panel::creation_menu(
+                menu,
+                viewer.clone(),
+                super::project_panel::Destination::Canvas(pos),
+                path,
+                w,
+                cx,
+            )
+            .item(item("Import Files...", Viewer::import_objects))
+            .separator()
+            .item(item("Arrange All Diagrams", Viewer::arrange_board))
+            .item(item("Fit Window", |v, w, cx| {
+                v.fit_window(&FitWindow, w, cx)
+            }))
         }
     }
 }
