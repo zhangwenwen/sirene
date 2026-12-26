@@ -152,6 +152,103 @@ projects with the optional `extras` field.
   overwriting the newer file.
 - File > Open Recent lists the last 10 files.
 
+## Create a workspace or project
+
+Choose **File > New Workspace** to start a folder with separate source files.
+Give the folder a new name. Reopen it later with **File > Open** and select
+`project.sirene` inside the folder. Choose **File > New Project** for a
+single self-contained `.sirene` file.
+
+Both commands start with one editable Mermaid flowchart. An untouched
+Untitled window is reused. Other documents stay open in their own windows.
+To bring the current diagrams into a project, use **Save Project As** or
+**Save as Folder Project** instead.
+
+You can also open **Project** in the status bar and use the two New
+buttons. In an existing project, right-click its root for the same commands.
+
+### Organize the current project
+
+**New Workspace** and **New Project** open independent canvases. To organize
+the current canvas, use **File > New Directory**, the folder button next to
+**Links**, or right-click the project root. Type one name and press Enter.
+Click the directory to collapse or expand it. Right-click it to add a
+subdirectory, flowchart or Markdown card. To move an existing file, select
+its diagram or card, right-click the destination and choose **Move active
+file here**. Linked instances move together. The root menu can move the
+file back. Use **Remove empty directory** to remove an unused group.
+
+Save to persist changes. A standalone project keeps the tree inside its file.
+In a workspace, empty directories live in the manifest. Files create matching
+subfolders under `diagrams/`, `notes/` or `assets/` on save. For example, a
+note and diagram under **Encoder** use `notes/Encoder/` and `diagrams/Encoder/`.
+Moving a file leaves its previous disk copy in place.
+
+## Folder projects and Markdown cards
+
+Open `examples/research-board/project.sirene` for a board with two Mermaid
+diagrams and a Markdown note. All three share the same camera. Press
+**secondary-9** to see the whole board.
+
+1. Choose **File > Save as Folder Project** and provide a new folder name.
+   The folder contains `project.sirene` for layout and relationships,
+   `diagrams/` for diagram sources, `notes/` for Markdown and `assets/`
+   for PNG and JPEG originals. Open the manifest to return to the board.
+2. With the drawing focused, press **N** to create a card and type in the
+   source pane. Select a node or subgraph first to attach the card with a
+   dotted line. Double-click the body to edit again. Drag the body or title
+   to move it. Right-click its Explorer row to collapse, expand or resize it.
+   Headings, lists and code fences have lightweight previews. Very long
+   notes show a bounded preview and remain complete in the editor.
+3. Right-click the project name and choose **Import files** to copy files
+   onto the board. Save to persist them. Later edits to the original imports
+   do not change the copies. Use **Add linked instance** on an item for a
+   second view of shared content, or **Duplicate Diagram** for a separate copy.
+4. Select a source diagram, node, group or card, then right-click another
+   Explorer item and choose **Link from selection**. Repeat to unlink.
+   Arrows point to diagrams. Dotted lines point to notes and images.
+   **Canvas** lists all instances, **Files** groups shared files, and **Links**
+   lists incoming and outgoing neighbors. The filter also searches note text.
+5. Save with **secondary-s**. If a managed file changes externally while the
+   project has unsaved edits, pack a copy before reloading. Removing an
+   instance leaves its external file on disk. Renaming changes its display
+   name. Keep the managed files at their recorded relative paths.
+6. To share a self-contained copy, right-click the root and choose
+   **Pack as single file** with a different .sirene filename. Save the
+   original folder project first to keep its files up to date.
+
+Folder projects currently allow 64 MiB of content counting repeated instances.
+A packed file must also fit the 64 MiB file limit after encoding images.
+Canvas SVG and PNG exports omit photo pixels and project relationship lines.
+Use the packed project to retain these. Earlier builds with strict schemas
+may reject the new fields.
+
+### Editing directly on the canvas
+
+- In a project, drag the circled **+** on a title bar onto another card,
+  image or diagram. Drop on a title bar to link the entire object, or on
+  a Mermaid flowchart node or group to follow that part of the drawing.
+  The target outline lights up during the drag.
+- Drag a flowchart node onto a different diagram to make a project link.
+  Option-drag (Alt-drag) a group title to link from that group. Connecting
+  nodes within a single diagram still edits the diagram itself.
+- Escape cancels a drag. Repeating a project link selects it. Click a curve
+  to select it in orange. Backspace or Delete removes it. Right-click it
+  to reverse direction, switch between a reference and an annotation, or
+  delete it. Drawing undo and redo work until you change the active object.
+- Right-click empty canvas space to create a note or flowchart at that
+  position, import files, arrange objects or fit the view. Right-click a
+  title bar or a card for the Explorer commands, including duplication,
+  linked instances and removal. Card menus also offer width and folding.
+
+### Project link curves
+
+Links between canvas objects use smooth curves. Drag a card above, below
+or beside a diagram to change the connection sides automatically. Dashed
+curves lead to notes and images. Solid curves with arrows lead to diagrams.
+This also applies to existing project links, including those that start at
+a selected node or subgraph. Mermaid keeps its own internal routing.
+
 ## Sirene projects
 
 Open `sirene examples/attention.sirene` to compare a baseline with a depth attention variant.
@@ -160,7 +257,7 @@ Open `sirene examples/attention.sirene` to compare a baseline with a depth atten
 2. Choose **File > Save Project As** (secondary-shift-p) and keep the `.sirene` extension.
    This copies the diagrams into a standalone file. Markdown prose stays in the original.
 3. The **Explorer** sidebar opens automatically. Click a diagram to center it and edit its
-   source. The toolbar beside **Diagrams** lets you add a Mermaid flowchart, duplicate the
+   source. The toolbar beside **Items** lets you add a Mermaid flowchart, duplicate the
    selected architecture, rename it or delete it. Hover over an icon for its label.
    Double-click a diagram name to edit it in place and press Enter to finish.
 4. Drag the title bars to arrange the diagrams. Click a diagram to edit its source.

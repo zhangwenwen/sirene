@@ -63,6 +63,7 @@ fn tint(scene: &mut Scene, mark: impl Fn(Owner) -> Option<Color>) {
 impl Viewer {
     pub(super) fn can_inspect(&self) -> bool {
         self.doc.project.is_some()
+            && self.doc.card().is_none()
             && self.doc.other.is_none()
             && Kind::of_lang(&self.doc.source, self.doc.lang()) == Kind::Flowchart
     }
@@ -154,7 +155,13 @@ impl Viewer {
         {
             let owners = self.owners(&self.selection);
             for (i, (code, lang)) in self.doc.canvas_blocks().into_iter().enumerate() {
-                if i == board.active {
+                if i == board.active
+                    || self
+                        .doc
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.graphs[i].card())
+                {
                     continue;
                 }
                 let lowered = diagram::lower_as(code, Some(lang));

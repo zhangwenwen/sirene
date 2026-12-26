@@ -1,11 +1,13 @@
 //! A window's document: the source pane beside the drawing (GUISHE-2, WYSIWY-1..6).
 
 mod arrange;
+mod cards;
 mod folds;
 pub(crate) mod guides;
 mod inspection;
 mod project_panel;
 mod tools;
+pub(crate) mod wires;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -60,6 +62,8 @@ struct CanvasSession {
 pub struct Viewer {
     canvas_session: Option<CanvasSession>,
     tools: tools::Tools,
+    pub(crate) wire: Option<(usize, usize)>,
+    canvas_menu: Option<wires::CanvasMenu>,
     pub doc: Document,
     /// The source pane's editor.
     pub source: Entity<EditorState>,
@@ -238,6 +242,8 @@ impl Viewer {
         let mut viewer = Self {
             canvas_session: None,
             tools: Default::default(),
+            wire: None,
+            canvas_menu: None,
             show_project: doc.project.is_some(),
             explorer: Default::default(),
             inspection: Default::default(),
@@ -414,6 +420,8 @@ impl Viewer {
     }
 
     fn clear_block_state(&mut self) {
+        self.wire = None;
+        self.canvas_menu = None;
         self.clear_focus();
         self.tools.note = None;
         self.name_field = None;
@@ -433,6 +441,7 @@ impl Viewer {
         self.show_project = true;
         self.explorer.filter = None;
         self.explorer.collapsed = false;
+        self.explorer.expand_path(p.graphs[p.active].directory());
         self.explorer.scroll.scroll_to_item(p.active);
         let name = p.graphs[p.active].name.clone();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
@@ -472,9 +481,13 @@ impl Viewer {
         let Some(p) = &mut self.doc.project else {
             return;
         };
+        let directory = p.graphs[p.active].directory().to_owned();
         let mut copy = if duplicate {
             let mut graph = p.graphs[p.active].clone();
             graph.name.push_str(" copy");
+            graph.file = None;
+            graph.id = None;
+            graph.links.clear();
             graph
         } else {
             crate::project::Graph::new(
@@ -487,6 +500,12 @@ impl Viewer {
         copy.position[0] = self.board.extent().1.x + 40.;
         let i = p.graphs.len();
         p.graphs.push(copy);
+        if duplicate && !directory.is_empty() {
+            p.assign_in(
+                self.doc.path.as_deref().and_then(std::path::Path::parent),
+                Some((i, &directory)),
+            );
+        }
         self.show_block(i, window, cx);
         let scene = self.scene(window);
         self.sync_board(window, scene);
@@ -630,7 +649,9 @@ impl Viewer {
             .temporary
             .get(&block)
             .filter(|m| self.doc.project.is_none() && !m.is_empty() && self.doc.takes_shapes());
-        let result = if (self.tools.simplified && self.doc.takes_shapes())
+        let result = if let Some(card) = self.doc.card() {
+            Ok(card.preview(&metrics, &theme))
+        } else if (self.tools.simplified && self.doc.takes_shapes())
             || overrides.is_some()
             || matches!(self.drag, Some(Drag::Move { .. }))
         {
@@ -1453,6 +1474,19 @@ impl Render for Viewer {
         };
         let aligned = self.inspection.aligned.is_some();
         let board = self.display_board();
+        let ports = self.doc.project.is_some() && !aligned;
+        let wire = self.wire;
+        let preview = match &self.drag {
+            Some(Drag::Wire { start, at, .. }) => Some((*start, *at)),
+            Some(Drag::Connect { start, at, .. })
+                if self
+                    .board_hit(*at)
+                    .is_some_and(|(i, _)| i != self.board.active) =>
+            {
+                Some((*start, *at))
+            }
+            _ => None,
+        };
         let controls = self.folds.controls.clone();
         let (zoom, pan, fit) = (self.zoom, self.pan, self.fit_pending);
         let viewport = self.viewport.clone();
@@ -1471,7 +1505,11 @@ impl Render for Viewer {
             selected.push(sirene_core::scene::Owner::Cluster(i));
         }
         let guides = self.guide_lines();
-        let band = self.rubber_band(window);
+        let band = if ports && preview.is_some() {
+            None
+        } else {
+            self.rubber_band(window)
+        };
         let ring = !full && self.drawing_focused(window);
         let field = self.label_field(window, px(160.0));
         // The field covers the label it edits: opaque, with its text centered like a label.
@@ -1553,6 +1591,9 @@ impl Render for Viewer {
                                         font: &drawing_font,
                                     },
                                 );
+                                if ports {
+                                    board.controls(&camera, &bounds, &theme, wire, preview, window);
+                                }
                             }
                             if aligned {
                                 return;
@@ -1610,6 +1651,10 @@ impl Render for Viewer {
             .context_menu(move |menu, window, cx| {
                 if aligned {
                     menu
+                } else if let Some(target) =
+                    menu_viewer.upgrade().and_then(|v| v.read(cx).canvas_menu)
+                {
+                    wires::menu(&menu_viewer, target, menu, window, cx)
                 } else {
                     crate::menu::build(&menu_viewer, menu, window, cx)
                 }
@@ -1712,6 +1757,15 @@ impl Render for Viewer {
             .on_action(cx.listener(Self::previous_diagram))
             .on_action(cx.listener(Self::save_action))
             .on_action(cx.listener(Self::save_as_action))
+            .on_action(cx.listener(|v, _: &crate::NewDirectory, w, cx| v.new_directory(w, cx)))
+            .on_action(cx.listener(|v, _: &crate::SaveFolder, w, cx| v.folder_copy(w, cx)))
+            .on_action(cx.listener(|v, _: &crate::NewCard, w, cx| {
+                if v.label.is_some() || v.tools.note.is_some() {
+                    cx.propagate();
+                    return;
+                }
+                v.new_note(w, cx)
+            }))
             .on_action(cx.listener(|v, _: &crate::SaveProjectAs, window, cx| {
                 v.save_dialog(true, window, cx).detach()
             }))

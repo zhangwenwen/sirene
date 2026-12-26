@@ -99,6 +99,11 @@ mod action {
             Reload,
             /// Open a window with a new document.
             New,
+            /// Start a project with separate diagram and note files.
+            NewWorkspace,
+            NewDirectory,
+            /// Start a self-contained project.
+            NewProject,
             /// Choose files to open.
             Open,
             /// Write the document to its file.
@@ -107,6 +112,8 @@ mod action {
             SaveAs,
             /// Save all diagrams and the canvas as a project.
             SaveProjectAs,
+            SaveFolder,
+            NewCard,
             /// Show or hide the source pane.
             ToggleSource,
             /// Show or hide the project sidebar.
@@ -383,9 +390,13 @@ pub(crate) fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("9"), FitWindow, None),
         KeyBinding::new(secondary!("r"), Reload, None),
         KeyBinding::new(secondary!("n"), New, None),
+        KeyBinding::new(secondary!("alt-shift-n"), NewWorkspace, None),
+        KeyBinding::new(secondary!("alt-n"), NewProject, None),
         KeyBinding::new(secondary!("o"), Open, None),
         KeyBinding::new(secondary!("s"), Save, None),
         KeyBinding::new(secondary!("shift-s"), SaveAs, None),
+        KeyBinding::new("n", NewCard, Some("Drawing")),
+        KeyBinding::new(secondary!("alt-shift-p"), SaveFolder, None),
         KeyBinding::new(secondary!("shift-p"), SaveProjectAs, None),
         KeyBinding::new(secondary!("b"), ToggleProject, None),
         KeyBinding::new(secondary!("e"), ToggleSource, None),
@@ -471,12 +482,17 @@ pub(crate) fn menus(recent: &[PathBuf]) -> Vec<Menu> {
             "File",
             vec![
                 MenuItem::action("New", New),
+                MenuItem::action("New Workspace...", NewWorkspace),
+                MenuItem::action("New Project...", NewProject),
+                MenuItem::action("New Directory...", NewDirectory),
                 MenuItem::action("Open...", Open),
                 MenuItem::submenu(menu("Open Recent", recent)),
                 MenuItem::separator(),
                 MenuItem::action("Save", Save),
                 MenuItem::action("Save As...", SaveAs),
                 MenuItem::action("Save Project As...", SaveProjectAs),
+                MenuItem::action("Save as Folder Project...", SaveFolder),
+                MenuItem::action("New Markdown Card", NewCard),
                 MenuItem::action("Reload", Reload),
                 MenuItem::separator(),
                 MenuItem::action("Export as PNG...", ExportPng),
@@ -579,6 +595,8 @@ pub(crate) fn init(cx: &mut App) {
     cx.on_action(|_: &New, cx| {
         open_or_report(Document::untitled(), cx);
     });
+    cx.on_action(|_: &NewWorkspace, cx| prompt_create(true, cx));
+    cx.on_action(|_: &NewProject, cx| prompt_create(false, cx));
     cx.on_action(|_: &Open, cx| prompt_open(cx));
     cx.on_action(|a: &OpenRecent, cx| open_paths(std::slice::from_ref(&a.path), cx));
     cx.on_action(|_: &ClearRecent, cx| {
@@ -698,6 +716,52 @@ fn open_or_report(doc: Document, cx: &mut App) {
             cx,
         ),
     }
+}
+
+/// Start independently of the visible document, even when all windows are closed.
+fn prompt_create(folder: bool, cx: &mut App) {
+    let owner = cx.active_window();
+    let name = if folder {
+        "Workspace"
+    } else {
+        "Project.sirene"
+    };
+    let chosen = cx.prompt_for_new_path(&dialog_dir(None), Some(name));
+    cx.spawn(async move |cx| {
+        let result = dialog_result(chosen.await, "choose project location").and_then(|choice| {
+            choice
+                .map(|path| workspace::create(path, folder))
+                .transpose()
+        });
+        cx.update(|cx| match result {
+            Ok(Some(path)) => {
+                // Recheck after the dialog in case the caller has started editing.
+                let reused = owner.is_some_and(|handle| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            let Some(v) = viewer_in(window, cx) else {
+                                return false;
+                            };
+                            if !v.read(cx).is_blank() {
+                                return false;
+                            }
+                            note_recent(&path, cx);
+                            v.update(cx, |v, cx| {
+                                v.set_document(Document::open(&path), window, cx)
+                            });
+                            true
+                        })
+                        .unwrap_or(false)
+                });
+                if !reused {
+                    open_or_report(Document::open(&path), cx);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => report_app_error(error, cx),
+        })
+    })
+    .detach();
 }
 
 /// Asks for files and opens each in a new window.
@@ -1018,11 +1082,11 @@ mod tests {
         };
         // macOS adds Hide sirene, Hide Others, and Show All, and keys for the first two.
         let mac = if cfg!(target_os = "macos") { 3 } else { 0 };
-        assert_eq!(all(&[]).len(), 56 + mac);
+        assert_eq!(all(&[]).len(), 61 + mac);
         let recent = [PathBuf::from("/a.mmd"), PathBuf::from("/b/c.mmd")];
         let names = all(&recent);
-        assert_eq!(names.len(), 58 + mac);
+        assert_eq!(names.len(), 63 + mac);
         assert!(names.contains(&"/b/c.mmd".to_owned()));
-        assert_eq!(key_bindings().len(), 45 + mac / 3 * 2);
+        assert_eq!(key_bindings().len(), 49 + mac / 3 * 2);
     }
 }

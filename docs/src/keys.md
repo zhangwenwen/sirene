@@ -9,11 +9,15 @@ Select All act on that text instead.
 | Keys | Action |
 |---|---|
 | secondary-n | New document |
+| secondary-alt-n | New Project (single .sirene file) |
+| secondary-alt-shift-n | New Workspace (folder) |
 | secondary-o | Open |
 | secondary-s | Save |
 | secondary-shift-f | Toggle full-screen canvas (Escape to exit) |
 | secondary-b | Show or hide the Project sidebar |
 | secondary-shift-m | Show or hide the minimap |
+| n (project drawing) | New Markdown card attached to a selected node or subgraph |
+| secondary-alt-shift-p | Save as Folder Project |
 | secondary-shift-p | Save Project As |
 | secondary-shift-s | Save As |
 | secondary-r | Reload from disk |

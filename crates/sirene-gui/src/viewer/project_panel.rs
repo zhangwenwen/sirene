@@ -2,14 +2,26 @@
 use super::*;
 use crate::ToggleProject;
 mod context;
-use context::{explorer_menu, outline_menu};
+mod directories;
+pub(super) use context::explorer_menu;
+use context::outline_menu;
 use gpui::component::{Icon, IconName as Glyph, Sizable};
 use gpui::{FontWeight, Hsla, ScrollHandle};
 
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Listing {
+    #[default]
+    Canvas,
+    Files,
+    Relations,
+}
 #[derive(Default)]
 pub(super) struct Explorer {
     pub(super) collapsed: bool,
+    listing: Listing,
     outline_closed: bool,
+    closed_dirs: std::collections::BTreeSet<String>,
+    directory_input: Option<(Entity<InputState>, Subscription)>,
     pub(super) scroll: ScrollHandle,
     pub(super) filter: Option<(Entity<InputState>, Subscription)>,
 }
@@ -275,7 +287,48 @@ impl Viewer {
                     .context_menu(explorer_menu(cx.entity().downgrade(), None)),
             );
             if !self.explorer.collapsed {
-                panel = panel.child(self.diagram_tree(p, &query, cx));
+                let mut modes = div().flex().items_center().px_1();
+                for (label, mode) in [
+                    ("Canvas", Listing::Canvas),
+                    ("Files", Listing::Files),
+                    ("Links", Listing::Relations),
+                ] {
+                    modes = modes.child(
+                        Button::new(label)
+                            .ghost()
+                            .compact()
+                            .small()
+                            .label(label)
+                            .disabled(mode == self.explorer.listing)
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.explorer.listing = mode;
+                                cx.notify();
+                            })),
+                    );
+                }
+                panel = panel
+                    .child(modes.child(tool(
+                        "new-directory",
+                        "New Directory…",
+                        Glyph::Folder,
+                        false,
+                        cx,
+                        Self::new_directory,
+                    )))
+                    .when_some(self.explorer.directory_input.as_ref(), |d, (input, _)| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .on_action(cx.listener(|v, _: &Escape, w, cx| {
+                                    v.explorer.directory_input = None;
+                                    w.focus(&v.drawing_focus, cx);
+                                    cx.notify();
+                                }))
+                                .child(Input::new(input).small()),
+                        )
+                    })
+                    .child(self.diagram_tree(p, &query, cx));
             } else {
                 panel = panel.child(
                     div()
@@ -309,13 +362,41 @@ impl Viewer {
                 )
                 .child(
                     div().px_2().pb_3().child(
-                        Button::new("create-project")
-                            .small()
-                            .w_full()
-                            .icon(Glyph::Plus)
-                            .label("Save Project As…")
-                            .on_click(
-                                cx.listener(|v, _, w, cx| v.save_dialog(true, w, cx).detach()),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                Button::new("new-workspace")
+                                    .small()
+                                    .w_full()
+                                    .icon(Glyph::Folder)
+                                    .label("New Workspace…")
+                                    .tooltip("New folder with separate diagrams, notes and assets")
+                                    .on_click(|_, w, cx| {
+                                        w.dispatch_action(Box::new(crate::NewWorkspace), cx)
+                                    }),
+                            )
+                            .child(
+                                Button::new("new-project")
+                                    .small()
+                                    .w_full()
+                                    .icon(Glyph::Plus)
+                                    .label("New Project…")
+                                    .tooltip("New self-contained .sirene file")
+                                    .on_click(|_, w, cx| {
+                                        w.dispatch_action(Box::new(crate::NewProject), cx)
+                                    }),
+                            )
+                            .child(
+                                Button::new("save-project-as")
+                                    .small()
+                                    .w_full()
+                                    .icon(Glyph::Plus)
+                                    .label("Save Project As…")
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.save_dialog(true, w, cx).detach()
+                                    })),
                             ),
                     ),
                 )
@@ -369,79 +450,174 @@ impl Viewer {
         let (muted, hover, rule) = (t.muted_foreground, t.list_hover, t.sidebar_border);
         let blue: Hsla = gpui::rgb(if self.dark { 0x76b5ff } else { 0x236bc1 }).into();
         let highlight = blue.opacity(if self.dark { 0.21 } else { 0.13 });
-        let visible = p
+        let listing = self.explorer.listing;
+        let current = &p.graphs[p.active];
+        let mut visible = p
             .graphs
             .iter()
             .enumerate()
+            .filter(|(i, g)| {
+                listing != Listing::Relations
+                    || *i == p.active
+                    || current.links.iter().any(|l| Some(l.target) == g.id)
+                    || g.links.iter().any(|l| Some(l.target) == current.id)
+            })
             .filter(|(_, g)| {
                 query.is_empty()
+                    || g.file
+                        .as_ref()
+                        .is_some_and(|s| s.to_lowercase().contains(query))
+                    || (g.language == "markdown" && g.source.to_lowercase().contains(query))
                     || g.name.to_lowercase().contains(query)
                     || g.language.contains(query)
             })
             .collect::<Vec<_>>();
+        if listing == Listing::Files {
+            visible.sort_by_key(|(i, g)| (g.file.as_deref(), *i != p.active));
+            visible.dedup_by(|a, b| a.1.file.is_some() && a.1.file == b.1.file);
+        }
         let count = visible.len();
-        let rows = visible.into_iter().map(|(i, g)| {
-            let active = i == p.active;
-            let (glyph, color) = match g.language.as_str() {
-                "dot" => (Glyph::Network, 0x239985),
-                "plantuml" => (Glyph::LayoutDashboard, 0x9872e0),
-                "latex" => (Glyph::FileText, 0xd68734),
-                _ => (Glyph::Network, if self.dark { 0x76b5ff } else { 0x327ace }),
-            };
-            let row = div()
-                .id(("project-row", i))
-                .debug_selector(move || format!("project-row-{i}"))
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(29.))
-                .pl(px(17.))
-                .pr_2()
-                .when_else(
-                    active,
-                    |d| d.bg(highlight),
-                    |d| d.hover(move |d| d.bg(hover)),
-                )
-                .child(
+        let tree = listing != Listing::Relations && !p.directories.is_empty();
+        let mut groups = std::collections::BTreeMap::new();
+        groups.insert("", Vec::new());
+        if tree {
+            for dir in &p.directories {
+                groups.insert(dir.as_str(), Vec::new());
+            }
+        }
+        for (i, g) in visible {
+            let dir = if tree { g.directory() } else { "" };
+            groups.entry(dir).or_default().push((i, g));
+        }
+        // Compare components so a sibling such as "A-2" never separates "A" from "A/B".
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by(|(a, _), (b, _)| a.split('/').cmp(b.split('/')));
+        let mut rows = Vec::new();
+        for (dir, items) in groups {
+            let depth = dir.split('/').filter(|s| !s.is_empty()).count();
+            let indent = px(17. + depth.min(8) as f32 * 12.);
+            if !dir.is_empty() && query.is_empty() {
+                let (parent, name) = dir.rsplit_once('/').unwrap_or(("", dir));
+                if self.explorer.hidden(parent) {
+                    continue;
+                }
+                let closed = self.explorer.closed_dirs.contains(dir);
+                let key = dir.to_owned();
+                let selector = format!("directory-{dir}");
+                rows.push(
                     div()
-                        .h_full()
-                        .w(px(15.))
-                        .border_l_1()
-                        .border_color(rule)
-                        .flex_none(),
-                )
-                .child(symbol(glyph, gpui::rgb(color).into()));
-            if active && let Some((field, _)) = &self.name_field {
-                return row
+                        .id(gpui::SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .flex()
+                        .items_center()
+                        .flex_none()
+                        .h(px(28.))
+                        .pl(indent - px(16.))
+                        .gap_1()
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(hover))
+                        .child(chevron(closed, muted))
+                        .child(symbol(
+                            if closed {
+                                Glyph::FolderClosed
+                            } else {
+                                Glyph::FolderOpen
+                            },
+                            muted,
+                        ))
+                        .child(caption(name.to_owned()))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if !v.explorer.closed_dirs.remove(&key) {
+                                v.explorer.closed_dirs.insert(key.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .context_menu(directories::directory_menu(
+                            cx.entity().downgrade(),
+                            dir.to_owned(),
+                            self.doc.path.clone(),
+                        ))
+                        .into_any_element(),
+                );
+                if closed {
+                    continue;
+                }
+            }
+            rows.extend(items.into_iter().map(|(i, g)| {
+                let active = i == p.active;
+                let (glyph, color) = match g.language.as_str() {
+                    "dot" => (Glyph::Network, 0x239985),
+                    "plantuml" => (Glyph::LayoutDashboard, 0x9872e0),
+                    "markdown" | "png" | "jpeg" | "latex" => (Glyph::FileText, 0xd68734),
+                    _ => (Glyph::Network, if self.dark { 0x76b5ff } else { 0x327ace }),
+                };
+                let row = div()
+                    .id(("project-row", i))
+                    .debug_selector(move || format!("project-row-{i}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(29.))
+                    .pl(if query.is_empty() { indent } else { px(17.) })
+                    .pr_2()
+                    .when_else(
+                        active,
+                        |d| d.bg(highlight),
+                        |d| d.hover(move |d| d.bg(hover)),
+                    )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .ml_1()
-                            .child(Input::new(field).small()),
+                            .h_full()
+                            .w(px(15.))
+                            .border_l_1()
+                            .border_color(rule)
+                            .flex_none(),
                     )
-                    .into_any_element();
-            }
-            row.cursor_pointer()
-                .child(
-                    caption(g.name.clone())
+                    .child(symbol(glyph, gpui::rgb(color).into()));
+                if active && let Some((field, _)) = &self.name_field {
+                    return row
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .ml_1()
+                                .child(Input::new(field).small()),
+                        )
+                        .into_any_element();
+                }
+                row.cursor_pointer()
+                    .child(
+                        caption(match listing {
+                            Listing::Files => g.file.clone().unwrap_or_else(|| g.name.clone()),
+                            Listing::Relations if !active => format!(
+                                "{} {}",
+                                if current.links.iter().any(|l| Some(l.target) == g.id) {
+                                    "→"
+                                } else {
+                                    "←"
+                                },
+                                g.name
+                            ),
+                            _ => g.name.clone(),
+                        })
                         .ml_2()
                         .when(active, |d| d.font_weight(FontWeight::MEDIUM)),
-                )
-                .when(p.saved_graphs.get(i) != Some(g), |d| {
-                    d.child(div().size(px(6.)).rounded_full().bg(blue))
-                })
-                .on_click(cx.listener(move |v, e: &gpui::ClickEvent, window, cx| {
-                    window.focus(&v.drawing_focus, cx);
-                    v.focus_diagram(i, window, cx);
-                    if e.click_count() >= 2 {
-                        v.rename_diagram(window, cx);
-                    }
-                    cx.notify();
-                }))
-                .context_menu(explorer_menu(cx.entity().downgrade(), Some(i)))
-                .into_any_element()
-        });
+                    )
+                    .when(p.saved_graphs.get(i) != Some(g), |d| {
+                        d.child(div().size(px(6.)).rounded_full().bg(blue))
+                    })
+                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, window, cx| {
+                        window.focus(&v.drawing_focus, cx);
+                        v.focus_diagram(i, window, cx);
+                        if e.click_count() >= 2 {
+                            v.rename_diagram(window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .context_menu(explorer_menu(cx.entity().downgrade(), Some(i)))
+                    .into_any_element()
+            }));
+        }
         div()
             .flex()
             .flex_col()
@@ -458,10 +634,26 @@ impl Viewer {
                     .pl_3()
                     .pr_1()
                     .child(
-                        caption(format!("Diagrams  {count}"))
+                        caption(format!("Items  {count}"))
                             .text_size(px(12.))
                             .text_color(muted),
                     )
+                    .child(tool(
+                        "new-note-card",
+                        "New Markdown card",
+                        Glyph::FileText,
+                        false,
+                        cx,
+                        Self::new_note,
+                    ))
+                    .child(tool(
+                        "import-object",
+                        "Import diagrams, notes or photos",
+                        Glyph::FolderOpen,
+                        false,
+                        cx,
+                        Self::import_objects,
+                    ))
                     .child(tool(
                         "new-diagram",
                         "New flowchart",

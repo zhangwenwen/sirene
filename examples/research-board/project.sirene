@@ -1,0 +1,52 @@
+{
+  "version": 2,
+  "active": 0,
+  "view": null,
+  "graphs": [
+    {
+      "name": "Overall architecture",
+      "language": "mermaid",
+      "file": "diagrams/overview.mmd",
+      "id": 1,
+      "links": [
+        {
+          "target": 2,
+          "node": "Decoder",
+          "kind": "reference"
+        }
+      ],
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Decoder",
+      "language": "mermaid",
+      "file": "diagrams/decoder.mmd",
+      "id": 2,
+      "links": [
+        {
+          "target": 3,
+          "node": "C",
+          "kind": "annotation"
+        }
+      ],
+      "position": [
+        0,
+        250
+      ]
+    },
+    {
+      "name": "阅读笔记",
+      "language": "markdown",
+      "file": "notes/queries.md",
+      "id": 3,
+      "width": 360,
+      "position": [
+        690,
+        250
+      ]
+    }
+  ]
+}

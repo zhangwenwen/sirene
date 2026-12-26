@@ -365,7 +365,113 @@ impl Project {
     }
 }
 
+use sirene_core::scene::{Element, Owner, Primitive, Pt, Scene, TextMetrics, TextStyle, Theme};
 impl Graph {
+    pub fn preview(&self, metrics: &impl TextMetrics, t: &Theme) -> Scene {
+        let width = self.width.unwrap_or(320) as f32;
+        let mut scene = Scene {
+            width,
+            height: 12.,
+            background: t.node_fill,
+            elements: Vec::new(),
+        };
+        if self.collapsed {
+            return scene;
+        }
+        let mut y = if self.photo() {
+            width * 0.72 + 18.
+        } else {
+            14.
+        };
+        let mut code = false;
+        let body = if self.source.is_empty() && !self.photo() {
+            "Double-click to write a note"
+        } else {
+            &self.source
+        };
+        let mut widths = std::collections::HashMap::new();
+        'lines: for raw in body.lines() {
+            if y > 4800. {
+                break;
+            }
+            if raw.starts_with("```") {
+                code = !code;
+                continue;
+            }
+            let heading =
+                !code && raw.trim_start_matches('#').starts_with(' ') && raw.starts_with('#');
+            let size = if heading {
+                19.
+            } else if code {
+                13.
+            } else {
+                15.
+            };
+            let style = TextStyle {
+                bold: heading || raw.starts_with("**"),
+                italic: false,
+            };
+            let raw = if heading {
+                raw.trim_start_matches('#').trim()
+            } else {
+                raw
+            };
+            let raw = if code {
+                raw.to_owned()
+            } else {
+                raw.trim_matches('*')
+                    .replacen("- ", "• ", usize::from(raw.starts_with("- ")))
+            };
+            let mut line = String::new();
+            let mut flush = |line: &mut String| {
+                let x = 14. + metrics.styled_width(line, size, style) / 2.;
+                scene.elements.push(Element {
+                    owner: Owner::Diagram,
+                    primitive: Primitive::Text {
+                        text: std::mem::take(line),
+                        center: Pt::new(x, y + size / 2.),
+                        size,
+                        color: if code { t.accent } else { t.text },
+                        style,
+                    },
+                });
+                y += size + 7.;
+                y
+            };
+            let mut used = 0.;
+            for c in raw.chars() {
+                let advance = *widths
+                    .entry((c, size as u32, style))
+                    .or_insert_with(|| metrics.styled_width(&c.to_string(), size, style));
+                if used + advance > width - 28. || line.len() >= 512 {
+                    let bottom = flush(&mut line);
+                    used = 0.;
+                    if bottom > 4800. {
+                        break 'lines;
+                    }
+                }
+                used += advance;
+                line.push(c);
+            }
+            flush(&mut line);
+        }
+        if y > 4800. {
+            scene.elements.push(Element {
+                owner: Owner::Diagram,
+                primitive: Primitive::Text {
+                    text: "… Open to read more".into(),
+                    center: Pt::new(width / 2., y + 8.),
+                    size: 13.,
+                    color: t.accent,
+                    style: Default::default(),
+                },
+            });
+            y += 22.;
+        }
+        scene.height = y + 12.;
+        scene
+    }
+
     pub fn thumbnail(&self) -> Option<std::sync::Arc<gpui::RenderImage>> {
         if !self.photo() || self.collapsed {
             return None;

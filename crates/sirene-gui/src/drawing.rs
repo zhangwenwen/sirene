@@ -29,12 +29,18 @@ pub enum Item {
 }
 
 pub(crate) enum Change {
+    Links(crate::viewer::wires::Wiring, crate::viewer::wires::Wiring),
     Source(String, String),
     Layout(crate::board::Snapshot, crate::board::Snapshot),
 }
 
 /// A pointer drag on the drawing.
 pub(crate) enum Drag {
+    Wire {
+        node: Option<String>,
+        start: Point<Pixels>,
+        at: Point<Pixels>,
+    },
     /// From node `from` toward the pointer at `at`, adding an edge where it ends.
     Connect {
         from: String,
@@ -215,6 +221,7 @@ impl Viewer {
     /// Selects `items`; one item also selects its source in the pane (WYSIWY-9).
     pub fn select(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
         self.selected_subgraph = None;
+        self.wire = None;
         self.selection = items;
         if let [item] = self.selection.as_slice() {
             let chart = &self.doc.chart;
@@ -337,6 +344,25 @@ impl Viewer {
                     self.write(e, window, cx);
                 }
             }
+            Change::Links(before, after) => {
+                let Some(p) = &mut self.doc.project else {
+                    return;
+                };
+                let (from, to) = if redo {
+                    (before, after)
+                } else {
+                    (after, before)
+                };
+                if &crate::viewer::wires::Wiring::capture(p) != from {
+                    self.future.clear();
+                    return;
+                }
+                to.restore(p);
+                self.wire = None;
+                self.board.dirty = true;
+                window.set_window_title(&self.doc.title());
+                cx.notify();
+            }
             Change::Layout(before, after) => {
                 let (from, to) = if redo {
                     (before, after)
@@ -389,6 +415,9 @@ impl Viewer {
             cx.notify();
             return;
         }
+        if self.project_press(e.position, false, window, cx) {
+            return;
+        }
         if e.modifiers.shift
             && self.doc.takes_shapes()
             && self.item_at(e.position, window).is_none()
@@ -416,10 +445,34 @@ impl Viewer {
                 return;
             }
         }
+        if self.doc.card().is_some() {
+            if e.click_count >= 2 {
+                self.edit_card(window, cx);
+            } else {
+                self.drag = Some(Drag::Tile { last: e.position });
+            }
+            return;
+        }
         if self.canvas_fold_click(e, window, cx) {
             return;
         }
         let hit = self.item_at(e.position, window);
+        if hit.is_none()
+            && e.modifiers.alt
+            && self.doc.project.is_some()
+            && !self.focused_group()
+            && self.doc.takes_shapes()
+            && let Some(id) = self.subgraph_at(e.position, window)
+        {
+            self.select(Vec::new(), cx);
+            self.drag = Some(Drag::Wire {
+                node: Some(id),
+                start: e.position,
+                at: e.position,
+            });
+            cx.notify();
+            return;
+        }
         if e.click_count >= 2 {
             self.drag = None;
             match hit {
@@ -584,7 +637,7 @@ impl Viewer {
                 self.invalidate_drawing();
                 self.anchor_group(&id, corner, next, window);
             }
-            Some(Drag::Connect { at, .. }) => *at = e.position,
+            Some(Drag::Wire { at, .. } | Drag::Connect { at, .. }) => *at = e.position,
             Some(Drag::Tile { last }) => {
                 let delta = e.position - *last;
                 if let Some(tile) =
@@ -616,6 +669,10 @@ impl Viewer {
         cx: &mut Context<Self>,
     ) {
         let drag = self.drag.take();
+        if let Some(Drag::Wire { node, .. }) = drag {
+            self.finish_wire(node, e.position, window, cx);
+            return;
+        }
         if let Some(Drag::BoxSelect { start, .. }) = drag {
             self.box_select(start, e.position, window, cx);
             cx.notify();
@@ -662,6 +719,9 @@ impl Viewer {
         if let Some((i, header)) = self.board_hit(e.position)
             && (header || i != self.board.active)
         {
+            if i != self.board.active && self.doc.project.is_some() && self.doc.takes_shapes() {
+                self.finish_wire(Some(from), e.position, window, cx);
+            }
             cx.notify();
             return;
         }
@@ -746,6 +806,10 @@ impl Viewer {
     }
 
     pub(crate) fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wire.is_some() && self.label.is_none() {
+            self.edit_wire(crate::viewer::wires::Edit::Delete, window, cx);
+            return;
+        }
         if self.label.is_some() {
             return;
         }
@@ -798,6 +862,7 @@ impl Viewer {
     pub(crate) fn deselect(&mut self, _: &Deselect, window: &mut Window, cx: &mut Context<Self>) {
         if self.label.is_none()
             && self.drag.is_none()
+            && self.wire.is_none()
             && (self.pop_focus(cx) || self.leave_canvas(window, cx))
         {
             return;
@@ -1255,6 +1320,9 @@ impl Viewer {
         }
         self.cancel_drag();
         self.menu_subgraph = None;
+        if self.project_press(e.position, true, window, cx) {
+            return;
+        }
         if let Some((i, _)) = self.board_hit(e.position) {
             self.show_block(i, window, cx);
         }

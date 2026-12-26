@@ -710,6 +710,388 @@ fn folder_rejects_unsafe_or_missing_sources() {
     }
 }
 
+#[gpui::test]
+fn markdown_cards_share_the_canvas_and_live_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "notes.sirene",
+        include_str!("../../../../examples/architecture-diff.sirene"),
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    canvas_click(c, "new-note-card");
+    c.simulate_input("# Findings");
+    c.run_until_parked();
+    assert_eq!(source(&v, c), "# Findings");
+    v.read_with(c,|v,_|{
+        assert_eq!(v.board.tiles.len(),3);
+        assert!(v.board.tiles[2].scene.elements.iter().any(|e|matches!(&e.primitive,sirene_core::scene::Primitive::Text{text,..} if text=="Findings")));
+        assert!(v.doc.problems.is_empty());
+    });
+    c.dispatch_action(Save);
+    c.run_until_parked();
+    assert_eq!(Document::open(&path).source, "# Findings");
+    canvas_click(c, "project-row-0");
+    assert!(source(&v, c).contains("Object Query"));
+}
+
+#[gpui::test]
+fn shortcut_links_a_card_then_saves_folder_and_packs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "start.sirene",
+        include_str!("../../../../examples/architecture-diff.sirene"),
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    let at = c.update(|w, cx| {
+        v.update(cx, |v, _| {
+            v.item_center(&crate::drawing::Item::Node("Q".into()), w)
+                .unwrap()
+        })
+    });
+    c.simulate_click(at, Modifiers::none());
+    c.simulate_keystrokes("n");
+    c.run_until_parked();
+    c.simulate_input("New note");
+    c.run_until_parked();
+    assert_eq!(source(&v, c), "New note");
+    let root = dir.path().join("paper");
+    c.dispatch_action(crate::SaveFolder);
+    c.run_until_parked();
+    let dest = root.clone();
+    cx.simulate_new_path_selection(move |_| Some(dest));
+    c.run_until_parked();
+    let manifest = root.join("project.sirene");
+    let project = Document::open(&manifest).project.unwrap();
+    assert_eq!(project.graphs[0].links[0].node.as_deref(), Some("Q"));
+    assert_eq!(
+        project.graphs[0].links[0].target,
+        project.graphs[2].id.unwrap()
+    );
+    assert_eq!(project.graphs[2].source, "New note");
+    c.dispatch_action(SaveProjectAs);
+    c.run_until_parked();
+    let dest = dir.path().join("packed.sirene");
+    cx.simulate_new_path_selection(move |_| Some(dest));
+    c.run_until_parked();
+    assert!(!v.read_with(c, |v, _| v.doc.project.as_ref().unwrap().folder()));
+    assert_eq!(source(&v, c), "New note");
+}
+
+#[gpui::test]
+fn research_board_opens_on_one_canvas(cx: &mut TestAppContext) {
+    // The example workspace is editable. Use isolated managed files here.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("diagrams")).unwrap();
+    std::fs::create_dir(root.join("notes")).unwrap();
+    write(root, "diagrams/overview.mmd", "flowchart LR\nA --> B\n");
+    write(root, "diagrams/detail.mmd", "flowchart TD\nC --> D\n");
+    write(root, "notes/queries.md", "# Query 更新\n");
+    let path = write(
+        root,
+        "project.sirene",
+        r#"{
+        "version":2,
+        "graphs":[
+            {"id":1,"name":"Overview","language":"mermaid","file":"diagrams/overview.mmd","position":[0,0],
+             "links":[{"target":3,"node":"A","kind":"annotation"}]},
+            {"id":2,"name":"Detail","language":"mermaid","file":"diagrams/detail.mmd","position":[0,300]},
+            {"id":3,"name":"Queries","language":"markdown","file":"notes/queries.md","position":[500,0]}
+        ]
+    }"#,
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    v.read_with(c, |v, _| {
+        assert!(v.doc.read_error.is_none());
+        assert_eq!(v.board.tiles.len(), 3);
+        assert!(v.board.tiles.iter().all(|t| !t.scene.elements.is_empty()));
+    });
+    canvas_click(c, "project-row-2");
+    assert!(source(&v, c).contains("Query 更新"));
+}
+
+fn drag_link(
+    c: &mut gpui::VisualTestContext,
+    from: gpui::Point<gpui::Pixels>,
+    to: gpui::Point<gpui::Pixels>,
+) {
+    c.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    c.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    c.run_until_parked();
+    c.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    c.run_until_parked();
+}
+
+#[gpui::test]
+fn drag_ports_select_reverse_delete_and_undo(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "cards.sirene",
+        r#"{"version":1,"graphs":[
+        {"name":"First","language":"markdown","source":"Hello","position":[0,0]},
+        {"name":"Second","language":"markdown","source":"World","position":[490,0]}
+    ]}"#,
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    let (a, b, mid) = v.read_with(c, |v, _| {
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        let a = v.board.tiles[0].port(&camera).center();
+        let b = v.board.tiles[1].port(&camera).center();
+        let center = camera.map(sirene_core::scene::Pt::new(
+            405.,
+            (v.board.tiles[0].scene.height - 30.) / 2. - 170. * 0.14 * 0.75,
+        ));
+        (a, b, center)
+    });
+    c.simulate_mouse_down(a, MouseButton::Left, Modifiers::none());
+    c.simulate_mouse_move(b, MouseButton::Left, Modifiers::none());
+    c.simulate_keystrokes("escape");
+    c.simulate_mouse_up(b, MouseButton::Left, Modifiers::none());
+    c.run_until_parked();
+    assert!(!v.read_with(c, |v, _| v.doc.is_edited()));
+    for _ in 0..2 {
+        drag_link(c, a, b);
+        v.read_with(c, |v, _| {
+            let p = v.doc.project.as_ref().unwrap();
+            assert_eq!(p.graphs[0].links.len(), 1);
+            assert_eq!(p.graphs[0].links[0].kind, "annotation");
+            assert_eq!(p.graphs[0].links[0].target, p.graphs[1].id.unwrap());
+        });
+    }
+    c.simulate_keystrokes("escape");
+    c.simulate_click(mid, Modifiers::none());
+    c.run_until_parked();
+    assert_eq!(v.read_with(c, |v, _| v.wire), Some((0, 0)));
+    c.simulate_mouse_down(mid, MouseButton::Right, Modifiers::none());
+    c.simulate_mouse_up(mid, MouseButton::Right, Modifiers::none());
+    c.run_until_parked();
+    c.simulate_keystrokes("down enter");
+    c.run_until_parked();
+    assert_eq!(v.read_with(c, |v, _| v.wire), Some((1, 0)));
+    c.simulate_keystrokes("backspace");
+    c.run_until_parked();
+    assert!(v.read_with(c, |v, _| {
+        v.doc
+            .project
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .all(|g| g.links.is_empty())
+    }));
+    for _ in 0..3 {
+        c.dispatch_action(crate::Undo);
+        c.run_until_parked();
+    }
+    assert!(!v.read_with(c, |v, _| v.doc.is_edited()));
+    c.dispatch_action(crate::Redo);
+    c.run_until_parked();
+    assert_eq!(
+        v.read_with(c, |v, _| v.doc.project.as_ref().unwrap().graphs[0]
+            .links
+            .len()),
+        1
+    );
+}
+
+#[gpui::test]
+fn drag_between_flowchart_nodes_persists_both_anchors(cx: &mut TestAppContext) {
+    use sirene_core::scene::{Owner, Pt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "two.sirene",
+        r#"{"version":1,"graphs":[
+        {"name":"First","language":"mermaid","source":"flowchart TD\nA --> B\n","position":[0,0]},
+        {"name":"Second","language":"mermaid","source":"flowchart TD\nC --> D\n","position":[300,0]}
+    ]}"#,
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    let [a, b] = v.read_with(c, |v, _| {
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        [0, 1].map(|i| {
+            let t = &v.board.tiles[i];
+            let (a, b) = t.scene.bounds(Owner::Node(i)).unwrap();
+            camera.map(Pt::new(
+                t.origin.x + (a.x + b.x) / 2.,
+                t.origin.y + (a.y + b.y) / 2.,
+            ))
+        })
+    });
+    drag_link(c, a, b);
+    c.dispatch_action(Save);
+    c.run_until_parked();
+    let p = Document::open(&path).project.unwrap();
+    assert_eq!(p.graphs[0].source, "flowchart TD\nA --> B\n");
+    assert_eq!(p.graphs[1].source, "flowchart TD\nC --> D\n");
+    let l = &p.graphs[0].links[0];
+    assert_eq!(l.node.as_deref(), Some("A"));
+    assert_eq!(l.target_node.as_deref(), Some("D"));
+}
+
+#[gpui::test]
+fn empty_canvas_menu_places_note_at_pointer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(
+        dir.path(),
+        "space.sirene",
+        r#"{"version":1,"graphs":[
+        {"name":"First","language":"markdown","source":"Hello","position":[0,0]}
+    ]}"#,
+    );
+    let (v, c) = open(cx, Document::open(&path));
+    let at = v.read_with(c, |v, _| v.frame().center() + point(px(20.), px(110.)));
+    c.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    c.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    c.run_until_parked();
+    c.simulate_keystrokes("down enter");
+    c.run_until_parked();
+    v.read_with(c, |v, _| {
+        assert_eq!(v.board.tiles.len(), 2);
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        let mut pt = v.board.tiles[1].origin;
+        pt.y -= crate::board::HEADER;
+        let d = camera.map(pt) - at;
+        assert!(d.x.abs() < px(1.) && d.y.abs() < px(1.));
+    });
+    c.simulate_input("New text");
+    c.run_until_parked();
+    assert_eq!(source(&v, c), "New text");
+}
+
+#[gpui::test]
+fn create_workspace_opens_fresh_folder_and_keeps_existing_files(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("My Workspace");
+    let (v, c) = open(cx, Document::untitled());
+    c.update(|w, _| w.activate_window());
+    c.dispatch_action(crate::NewWorkspace);
+    c.run_until_parked();
+    let dest = root.clone();
+    cx.simulate_new_path_selection(move |_| Some(dest));
+    c.run_until_parked();
+    let manifest = root.join("project.sirene");
+    assert!(root.join("notes").is_dir() && root.join("assets").is_dir());
+    v.read_with(c, |v, _| {
+        assert_eq!(v.doc.path.as_ref(), Some(&manifest));
+        let project = v.doc.project.as_ref().unwrap();
+        assert!(project.folder());
+        assert_eq!(project.graphs.len(), 1);
+        let file = root.join(project.graphs[0].file.as_ref().unwrap());
+        assert!(file.starts_with(root.join("diagrams")));
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            crate::document::STARTER
+        );
+        assert!(!v.doc.is_edited());
+    });
+    let before = std::fs::read(&manifest).unwrap();
+    assert!(crate::workspace::create(root, true).is_err());
+    assert_eq!(std::fs::read(manifest).unwrap(), before);
+}
+
+#[gpui::test]
+fn create_project_is_independent_of_unsaved_document(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Research.v2");
+    let mut doc = Document::untitled();
+    let draft = "flowchart LR\nOriginal --> Unsaved\n";
+    doc.set_source(draft.to_owned());
+    let (v, c) = open(cx, doc);
+    c.update(|w, _| w.activate_window());
+    c.dispatch_action(crate::NewProject);
+    c.run_until_parked();
+    cx.simulate_new_path_selection(|_| None);
+    c.run_until_parked();
+    assert_eq!(source(&v, c), draft);
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    c.dispatch_action(crate::NewProject);
+    c.run_until_parked();
+    cx.simulate_new_path_selection(move |_| Some(path));
+    c.run_until_parked();
+    assert_eq!(source(&v, c), draft);
+    assert!(v.read_with(c, |v, _| v.doc.is_edited()));
+    assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+    let path = dir.path().join("Research.v2.sirene");
+    let doc = Document::open(&path);
+    assert!(!doc.project.as_ref().unwrap().folder());
+    assert_eq!(doc.source, crate::document::STARTER);
+    let old = write(dir.path(), "existing.sirene", "keep");
+    assert!(crate::workspace::create(old.clone(), false).is_err());
+    assert_eq!(std::fs::read_to_string(old).unwrap(), "keep");
+}
+
+#[gpui::test]
+fn new_directory_organizes_workspace_and_packed_project(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    let path = crate::workspace::create(root.clone(), true).unwrap();
+    let (v, c) = open(cx, Document::open(&path));
+    let pick = |c: &mut gpui::VisualTestContext, id: &'static str, keys: &str| {
+        let at = c
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+            .center();
+        c.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        c.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        c.run_until_parked();
+        c.simulate_keystrokes(keys);
+        c.run_until_parked();
+    };
+    c.dispatch_action(crate::NewDirectory);
+    c.run_until_parked();
+    c.simulate_input("../outside");
+    c.simulate_keystrokes("enter escape");
+    c.run_until_parked();
+    assert!(!v.read_with(c, |v, _| v.doc.is_edited()));
+    canvas_click(c, "new-directory");
+    c.simulate_input("论文");
+    c.simulate_keystrokes("enter");
+    c.run_until_parked();
+    assert!(v.read_with(c, |v, _| v.doc.is_edited()));
+    pick(c, "directory-论文", "down enter");
+    c.simulate_input("方法");
+    c.simulate_keystrokes("enter");
+    c.run_until_parked();
+    pick(c, "directory-论文/方法", "down down down enter");
+    c.simulate_input("hello");
+    c.run_until_parked();
+    assert_eq!(source(&v, c), "hello");
+    canvas_click(c, "directory-论文");
+    assert!(c.debug_bounds("directory-论文/方法").is_none());
+    canvas_click(c, "directory-论文");
+    canvas_click(c, "project-row-0");
+    pick(c, "directory-论文", "down down down down enter");
+    c.dispatch_action(Save);
+    c.run_until_parked();
+    assert!(!v.read_with(c, |v, _| v.doc.is_edited()));
+    let mut doc = Document::open(&path);
+    let p = doc.project.as_ref().unwrap();
+    assert_eq!(p.graphs[0].directory(), "论文");
+    assert_eq!(p.graphs[1].directory(), "论文/方法");
+    for g in &p.graphs {
+        assert!(root.join(g.file.as_ref().unwrap()).is_file());
+    }
+    let packed = tmp.path().join("packed.sirene");
+    doc.save_as(packed.clone()).unwrap();
+    let (other, c) = open_another(cx, Document::open(&packed));
+    c.dispatch_action(crate::NewDirectory);
+    c.run_until_parked();
+    c.simulate_input("empty");
+    c.simulate_keystrokes("enter");
+    c.run_until_parked();
+    c.dispatch_action(Save);
+    c.run_until_parked();
+    assert!(!other.read_with(c, |v, _| v.doc.is_edited()));
+    let p = Document::open(&packed).project.unwrap();
+    assert!(p.directories.contains("empty"));
+    assert_eq!(p.graphs[1].source, "hello");
+    assert_eq!(p.graphs[1].directory(), "论文/方法");
+}
+
 #[cfg(unix)]
 #[test]
 fn nested_directory_rejects_symlink_on_save() {

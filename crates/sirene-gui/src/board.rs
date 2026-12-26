@@ -1,4 +1,5 @@
 //! A shared camera for the independent diagram blocks in a Markdown document.
+mod curve;
 use crate::paint::{self, Metrics, Placement};
 use crate::viewer::Viewer;
 use gpui::{App, Bounds, Context, Pixels, Point, Window, point, px, size};
@@ -9,9 +10,22 @@ use std::rc::Rc;
 pub(crate) const HEADER: f32 = 30.;
 pub(crate) const GAP: f32 = 40.;
 
+#[derive(Clone, Copy)]
+struct BoardLink {
+    target: usize,
+    index: usize,
+    annotation: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct Tile {
     source: Rc<str>,
+    photo: Option<std::sync::Arc<gpui::RenderImage>>,
+    links: Vec<BoardLink>,
+    anchors: std::collections::BTreeMap<String, (Pt, Pt)>,
+    object: Option<u64>,
+    relations: Vec<crate::project::Link>,
+    card: bool,
     folds: std::collections::BTreeMap<String, bool>,
     title: String,
     title_width: f32,
@@ -155,7 +169,21 @@ impl Board {
                 window,
                 cx,
             );
-            paint::paint(&tile.scene, &at, Some(clip), font, window, cx);
+            if let Some(data) = &tile.photo {
+                let dim = data.size(0);
+                let k = (tile.scene.width / (dim.width.0 as f32))
+                    .min(tile.scene.width * 0.72 / (dim.height.0 as f32));
+                let w = (dim.width.0 as f32) * k;
+                let h = (dim.height.0 as f32) * k;
+                let area = Bounds::new(
+                    at.map(Pt::new((tile.scene.width - w) / 2., 8.)),
+                    size(px(w * at.zoom), px(h * at.zoom)),
+                );
+                let _ = window.paint_image(area, area, Default::default(), data.clone(), 0, false);
+            }
+            if !tile.card || camera.zoom >= 0.25 {
+                paint::paint(&tile.scene, &at, Some(clip), font, window, cx);
+            }
             window.paint_quad(gpui::quad(
                 bounds,
                 0.,
@@ -164,6 +192,20 @@ impl Board {
                 border,
                 gpui::BorderStyle::Solid,
             ));
+        }
+        for (i, tile) in self.tiles.iter().enumerate() {
+            for link in &tile.links {
+                if let Some((a, b)) = self.ends(i, link, camera) {
+                    curve::draw(
+                        a,
+                        b,
+                        link.annotation,
+                        clip,
+                        paint::color(theme.accent),
+                        window,
+                    );
+                }
+            }
         }
     }
 }
@@ -199,6 +241,27 @@ impl Viewer {
         let theme = self.theme();
         let fresh = self.board.tiles.len() != count;
         let mut tiles = Vec::new();
+        let mut needed = vec![std::collections::BTreeSet::new(); count];
+        if let Some(p) = &self.doc.project {
+            let ids: std::collections::HashMap<_, _> = p
+                .graphs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, g)| Some((g.id?, i)))
+                .collect();
+            for (i, g) in p.graphs.iter().enumerate() {
+                for l in &g.links {
+                    if let Some(key) = &l.node {
+                        needed[i].insert(key.as_str());
+                    }
+                    if let Some(key) = &l.target_node
+                        && let Some(&j) = ids.get(&l.target)
+                    {
+                        needed[j].insert(key.as_str());
+                    }
+                }
+            }
+        }
         for (i, (code, lang)) in self.doc.canvas_blocks().into_iter().enumerate() {
             let old = self.board.tiles.get(i);
             let graph = self.doc.project.as_ref().map(|p| &p.graphs[i]);
@@ -209,6 +272,14 @@ impl Viewer {
                     Rc::make_mut(&mut tile).elements.extend(notes.elements);
                 }
                 tile
+            } else if let Some(card) = graph.filter(|g| g.card()) {
+                if let Some(t) =
+                    old.filter(|t| !self.board.restyle && t.object == card.id && &*t.source == code)
+                {
+                    t.scene.clone()
+                } else {
+                    Rc::new(card.preview(&metrics, &theme))
+                }
             } else if let Some(t) = old.filter(|t| {
                 !self.board.restyle && t.folds == folds && t.lang == lang && &*t.source == code
             }) {
@@ -235,12 +306,76 @@ impl Viewer {
             };
             let name = graph.map_or_else(|| format!("Diagram {}", i + 1), |g| g.name.clone());
             let title = format!("⠿  {}", name.chars().take(80).collect::<String>());
-            let title_width = sirene_core::scene::TextMetrics::width(&metrics, &title, 13.) + 24.;
+            let title_width = sirene_core::scene::TextMetrics::width(&metrics, &title, 13.)
+                + if graph.is_some() { 40. } else { 24. };
+            let photo = graph.filter(|g| g.photo() && !g.collapsed).and_then(|g| {
+                old.filter(|t| g.id.is_some() && t.object == g.id)
+                    .and_then(|t| t.photo.clone())
+                    .or_else(|| g.thumbnail())
+            });
+            let mut links = Vec::new();
+            if let (Some(t), Some(g)) = (old, graph)
+                && !fresh
+                && !self.board.restyle
+                && Rc::ptr_eq(&t.scene, &scene)
+                && t.relations == g.links
+            {
+                links.clone_from(&t.links);
+            } else if let (Some(g), Some(p)) = (graph, &self.doc.project)
+                && !g.links.is_empty()
+            {
+                for (index, link) in g.links.iter().enumerate() {
+                    let Some(j) = p.graphs.iter().position(|t| t.id == Some(link.target)) else {
+                        continue;
+                    };
+                    links.push(BoardLink {
+                        target: j,
+                        index,
+                        annotation: link.kind == "annotation",
+                    });
+                }
+            }
+            let mut anchors = std::collections::BTreeMap::new();
+            if !needed[i].is_empty() && graph.is_some_and(|g| !g.card()) {
+                if let Some(t) = old.filter(|t| {
+                    Rc::ptr_eq(&scene, &t.scene)
+                        && needed[i].iter().all(|k| t.anchors.contains_key(*k))
+                }) {
+                    anchors.clone_from(&t.anchors);
+                } else {
+                    let chart = sirene_core::flowchart::parse(code).lower().flowchart;
+                    for &key in &needed[i] {
+                        let owner = chart
+                            .nodes
+                            .iter()
+                            .position(|n| n.id == key)
+                            .map(sirene_core::scene::Owner::Node)
+                            .or_else(|| {
+                                chart
+                                    .subgraphs
+                                    .iter()
+                                    .position(|g| g.id == key)
+                                    .map(sirene_core::scene::Owner::Cluster)
+                            });
+                        if let Some(pair) = owner.and_then(|o| scene.bounds(o)) {
+                            anchors.insert(key.to_owned(), pair);
+                        }
+                    }
+                }
+            }
             tiles.push(Tile {
+                anchors,
+                photo,
+                links,
+                relations: graph.map(|g| g.links.clone()).unwrap_or_default(),
+                card: graph.is_some_and(|g| g.card()),
+                object: graph.and_then(|g| g.id),
                 folds,
                 title,
                 title_width,
-                source: Rc::from(code),
+                source: old
+                    .filter(|t| &*t.source == code)
+                    .map_or_else(|| Rc::from(code), |t| t.source.clone()),
                 lang,
                 scene,
                 origin: graph.map_or_else(
@@ -344,6 +479,12 @@ impl Board {
         }
         let tile = Tile {
             source: Rc::from(""),
+            photo: None,
+            links: vec![],
+            anchors: Default::default(),
+            object: None,
+            relations: vec![],
+            card: false,
             folds: Default::default(),
             title: String::new(),
             title_width: 0.,
@@ -486,6 +627,120 @@ impl Viewer {
             tile.origin = origin;
             if let Some(p) = &mut self.doc.project {
                 p.graphs[i].position = [origin.x, origin.y];
+            }
+        }
+    }
+}
+
+type Area = Bounds<Pixels>;
+type Screen = Point<Pixels>;
+
+impl Tile {
+    fn endpoint(&self, key: Option<&str>, camera: &Placement) -> Area {
+        let Some(&(a, b)) = key.and_then(|k| self.anchors.get(k)) else {
+            return self.bounds(camera);
+        };
+        Bounds::new(
+            camera.map(Pt::new(self.origin.x + a.x, self.origin.y + a.y)),
+            size(px((b.x - a.x) * camera.zoom), px((b.y - a.y) * camera.zoom)),
+        )
+    }
+    pub(crate) fn port(&self, camera: &Placement) -> Area {
+        let b = self.bounds(camera);
+        let side = px((HEADER * camera.zoom * 0.65).clamp(12., 20.));
+        let center = b.origin + point(b.size.width - side * 0.75, px(HEADER * camera.zoom * 0.5));
+        Bounds::new(center - point(side, side) * 0.5, size(side, side))
+    }
+}
+
+impl Board {
+    fn ends(&self, i: usize, link: &BoardLink, camera: &Placement) -> Option<(Area, Area)> {
+        let tile = self.tiles.get(i)?;
+        let l = tile.relations.get(link.index)?;
+        Some((
+            tile.endpoint(l.node.as_deref(), camera),
+            self.tiles
+                .get(link.target)?
+                .endpoint(l.target_node.as_deref(), camera),
+        ))
+    }
+    pub(crate) fn port_hit(&self, p: Screen, camera: &Placement) -> Option<usize> {
+        self.order()
+            .rev()
+            .find(|&i| self.tiles[i].port(camera).contains(&p))
+    }
+    pub(crate) fn link_hit(&self, p: Screen, camera: &Placement) -> Option<(usize, usize)> {
+        for (i, t) in self.tiles.iter().enumerate().rev() {
+            for l in t.links.iter().rev() {
+                if let Some((a, b)) = self.ends(i, l, camera)
+                    && curve::hit(a, b, p)
+                {
+                    return Some((i, l.index));
+                }
+            }
+        }
+        None
+    }
+    pub(crate) fn controls(
+        &self,
+        camera: &Placement,
+        clip: &Area,
+        theme: &Theme,
+        selected: Option<(usize, usize)>,
+        preview: Option<(Screen, Screen)>,
+        w: &mut Window,
+    ) {
+        let accent = paint::color(theme.accent);
+        if let Some((i, k)) = selected
+            && let Some(l) = self
+                .tiles
+                .get(i)
+                .and_then(|t| t.links.iter().find(|l| l.index == k))
+            && let Some((a, b)) = self.ends(i, l, camera)
+        {
+            curve::draw(a, b, l.annotation, clip, gpui::rgb(0xf28c28).into(), w);
+        }
+        if let Some((start, p)) = preview {
+            let dst = self
+                .hit(p, camera)
+                .filter(|(i, _)| *i != self.active)
+                .map(|(i, _)| self.tiles[i].bounds(camera));
+            if let Some(area) = dst {
+                w.paint_quad(gpui::quad(
+                    area,
+                    3.,
+                    gpui::transparent_black(),
+                    3.,
+                    accent,
+                    gpui::BorderStyle::Solid,
+                ));
+            }
+            curve::draw(
+                Area::new(start, Default::default()),
+                Area::new(p, Default::default()),
+                false,
+                clip,
+                accent,
+                w,
+            );
+        }
+        for i in self.order() {
+            let area = self.tiles[i].port(camera);
+            if !area.intersects(clip) {
+                continue;
+            }
+            let r = area.size.width * 0.5;
+            w.paint_quad(gpui::quad(
+                area,
+                r,
+                paint::color(theme.background),
+                1.5,
+                accent,
+                gpui::BorderStyle::Solid,
+            ));
+            let c = area.center();
+            for v in [point(r * 0.48, px(0.)), point(px(0.), r * 0.48)] {
+                paint::line(c - v, c + v, accent, w);
             }
         }
     }

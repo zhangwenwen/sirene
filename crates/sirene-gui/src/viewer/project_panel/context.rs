@@ -5,7 +5,7 @@ use gpui::component::menu::{PopupMenu, PopupMenuItem};
 type Command = fn(&mut Viewer, &mut Window, &mut Context<Viewer>);
 
 /// Bind a menu to its row, not to whatever happens to be selected on dismissal.
-pub(super) fn explorer_menu(
+pub(in crate::viewer) fn explorer_menu(
     viewer: gpui::WeakEntity<Viewer>,
     target: Option<usize>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
@@ -60,8 +60,9 @@ pub(super) fn explorer_menu(
                 .item(
                     item("New Flowchart", |v, w, cx| v.add_diagram(false, w, cx)).icon(Glyph::Plus),
                 );
-            if sirene_core::diagram::Kind::of_lang(&g.source, Some(g.lang()))
-                == sirene_core::diagram::Kind::Flowchart
+            if !g.card()
+                && sirene_core::diagram::Kind::of_lang(&g.source, Some(g.lang()))
+                    == sirene_core::diagram::Kind::Flowchart
             {
                 if v.fragment.is_some() {
                     menu = menu.item(item("Paste Module", |v, w, cx| {
@@ -86,6 +87,59 @@ pub(super) fn explorer_menu(
                     .item(item("Fold All", |v, w, cx| v.fold_all(true, w, cx)))
                     .item(item("Expand All", |v, w, cx| v.fold_all(false, w, cx)));
             }
+            menu = menu
+                .separator()
+                .item(item("Add linked instance", Viewer::reference));
+            if g.card() {
+                menu = menu
+                    .item(item("Edit card", Viewer::edit_card))
+                    .item(item(
+                        if g.collapsed {
+                            "Expand card"
+                        } else {
+                            "Collapse card"
+                        },
+                        |v, w, cx| v.resize_card(0, w, cx),
+                    ))
+                    .item(item("Wider", |v, w, cx| v.resize_card(80, w, cx)))
+                    .item(item("Narrower", |v, w, cx| v.resize_card(-80, w, cx)));
+            }
+            if *i != project.active {
+                let from = project.active;
+                let to = *i;
+                let key = v
+                    .selected_nodes()
+                    .first()
+                    .cloned()
+                    .or_else(|| v.selected_subgraph.clone());
+                let exists = project.graphs[from]
+                    .links
+                    .iter()
+                    .any(|l| Some(l.target) == g.id && l.node == key && l.target_node.is_none());
+                let weak = viewer.clone();
+                let path = path.clone();
+                let before = project.graphs[from].name.clone();
+                let after = g.name.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(if exists {
+                        "Remove link from selection"
+                    } else {
+                        "Link from selection"
+                    })
+                    .on_click(move |_, w, cx| {
+                        let _ = weak.update(cx, |v, cx| {
+                            if v.doc.path == path
+                                && v.doc.project.as_ref().is_some_and(|p| {
+                                    p.graphs.get(from).is_some_and(|g| g.name == before)
+                                        && p.graphs.get(to).is_some_and(|g| g.name == after)
+                                })
+                            {
+                                v.toggle_relation(from, to, key.clone(), w, cx);
+                            }
+                        });
+                    }),
+                );
+            }
             menu.separator().item(
                 item("Delete Diagram…", Viewer::remove_diagram)
                     .icon(Icon::default().data(DELETE))
@@ -101,10 +155,33 @@ pub(super) fn explorer_menu(
                 })
                 .icon(Glyph::FolderOpen),
             )
-            .item(item("Save Project", |v, w, cx| v.save(w, cx).detach()))
-            .item(item("Save Project As…", |v, w, cx| {
-                v.save_dialog(true, w, cx).detach()
+            .item(item("New Directory…", Viewer::new_directory))
+            .item(
+                item("Move active file to root", |v, w, cx| {
+                    v.move_active_to("", w, cx)
+                })
+                .disabled(project.graphs[project.active].directory().is_empty()),
+            )
+            .separator()
+            .item(item("New Workspace…", |_, w, cx| {
+                w.dispatch_action(Box::new(crate::NewWorkspace), cx)
             }))
+            .item(item("New Project…", |_, w, cx| {
+                w.dispatch_action(Box::new(crate::NewProject), cx)
+            }))
+            .separator()
+            .item(item("New Markdown card", Viewer::new_note))
+            .item(item("Import files…", Viewer::import_objects))
+            .item(item("Save as Folder Project…", Viewer::folder_copy))
+            .item(item("Save Project", |v, w, cx| v.save(w, cx).detach()))
+            .item(item(
+                if project.folder() {
+                    "Pack as single file…"
+                } else {
+                    "Save Project As…"
+                },
+                |v, w, cx| v.save_dialog(true, w, cx).detach(),
+            ))
             .separator()
             .item(
                 item(

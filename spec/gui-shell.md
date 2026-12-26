@@ -50,6 +50,9 @@ ems a character of text) lies wholly outside the drawing area is skipped.
 | FitWindow | secondary-9 | zoom so the drawing fits, no pan |
 | Reload | secondary-r | re-read the file, asking first when there are unsaved edits (WYSIWY-5) |
 | New | secondary-n | open a new document (WYSIWY-7) |
+| New Directory | menu | add a directory in the current project |
+| New Workspace | secondary-alt-shift-n | create a new folder with a project.sirene manifest and separate content files |
+| New Project | secondary-alt-n | create a standalone file, appending .sirene if absent |
 | Open | secondary-o | choose files; an unedited Untitled window shows the first, others open new windows |
 | Save | secondary-s | save (WYSIWY-4) |
 | ToggleProject | secondary-b | toggle the project sidebar (WYSIWY-20) |
@@ -265,3 +268,53 @@ folding, linked selection across diagrams on the shared camera, and single-line
 node notes. Projects store slots and notes separately from Mermaid. Selection
 export includes only selected nodes, their internal links, selected cluster
 contents and attached notes. View overlays never change graph topology.
+
+### Folder workspaces
+
+A version 2 .sirene manifest owns the common infinite canvas and refers to
+files under diagrams/, notes/ and assets/ relative to its directory.
+Version 1 embeds content. Conversion creates a new workspace and never
+deletes originals. Instances sharing a file edit the same content but retain
+their own geometry, camera slots and folds. Copies are independent.
+Reject traversal, symlinks, missing sources and conflicting external saves.
+A Markdown card uses the source editor and a lightweight wrapped canvas preview.
+Project links are independent of Mermaid layout and survive packing.
+
+### Project link curves
+
+Project references and annotations use cubic Bézier paths. Pick facing
+edges using the current bounds of the source object (or its selected
+node or group) and destination. Use the end tangent for reference arrows.
+Keep annotation dashes readable across zoom levels. Changing the camera
+or moving a card must not change stored relationships or diagram source.
+
+### Direct canvas editing
+
+Project titles expose a drag connector. Release on another object to link
+the two, optionally anchoring either end on a Mermaid flowchart node or
+group. Dragging between nodes of the same diagram retains native editing.
+Escape, an empty drop and dropping on the source cancel a connector drag.
+Identical drops select the existing relationship. Selecting a curve enables
+Delete and a relationship menu. Undo and redo cover project link edits.
+Right clicks on cards and titles expose object commands. Empty project space
+offers creation at the clicked world coordinates.
+
+### Starting a project
+
+File, the non-project Explorer and the project root menu expose both New
+actions. Each starts from the standard starter diagram. Save Project As
+and Save as Folder Project continue to convert the current document.
+Cancel leaves the window unchanged. Creation never overwrites a file or
+reuses an existing directory. On success open the new project, reusing
+only an unedited Untitled window, and add its manifest or file to Recents.
+
+### Explorer directories
+
+New Workspace and New Project always start independent canvases. New Directory
+adds a logical directory to the active project. Track empty directories in the
+manifest and retain them across packing and reopening. Directory changes count
+as edits. Render nested rows in Canvas and Files, keeping the Links list flat.
+Allow new diagrams, notes and subdirectories inside directories and moving all
+instances of an active file together. Preserve the previous disk copy and the
+canvas layout. Each workspace file uses the directory hierarchy under its
+managed content root. Reject unsafe names and symlinks at every path level.
