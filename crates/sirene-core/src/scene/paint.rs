@@ -488,13 +488,21 @@ pub fn flowchart(
     // The formulas typeset to size the layout are the ones drawn.
     let px = Px::new(metrics, theme);
     let formulas = px.formulas.clone();
+    let place = |chart: &Flowchart| -> crate::Result<layout::Layout> {
+        let graph = chart.layout_graph(&px)?;
+        let mut layout = layout::layout(&graph, &CONFIG)?;
+        if !chart.subgraph_offsets.is_empty() {
+            super::offsets::apply(chart, &graph, &mut layout);
+        }
+        Ok(layout)
+    };
     let Some(c) = chart.collapsed() else {
-        let layout = layout::layout(&chart.layout_graph(&px)?, &CONFIG)?;
+        let layout = place(chart)?;
         return Ok(draw_with(chart, &layout, metrics, theme, formulas)?.0);
     };
     chart.validate_edge_endpoints()?;
     // Collapsed subgraphs (FLOWMO-15): draw the folded chart, owned by the original's elements.
-    let layout = layout::layout(&c.chart.layout_graph(&px)?, &CONFIG)?;
+    let layout = place(&c.chart)?;
     let mut scene = draw_with(&c.chart, &layout, metrics, theme, formulas)?.0;
     for e in &mut scene.elements {
         e.owner = match e.owner {
@@ -703,6 +711,24 @@ pub(super) fn draw_with(
         })
         .collect();
     let mut reach = Reach::default();
+    if !chart.subgraph_offsets.is_empty() {
+        for &r in layout
+            .clusters
+            .iter()
+            .chain(&layout.nodes)
+            .chain(&layout.notes)
+            .chain(
+                layout
+                    .edges
+                    .iter()
+                    .flatten()
+                    .filter_map(|e| e.label.as_ref()),
+            )
+        {
+            let b = at(r);
+            reach.add(b.center(), b.w / 2.0 + MARGIN, b.h / 2.0 + MARGIN + title_h);
+        }
+    }
     for (i, (e, route)) in chart.edges.iter().zip(&layout.edges).enumerate() {
         let Some(route) = route else { continue };
         if e.stroke == Line::Invisible {
@@ -910,7 +936,42 @@ impl Reach {
     }
 }
 
-/// Moves a primitive by `d`.
+impl Scene {
+    /// Paint another scene, including its background, into this scene for export.
+    /// The caller sets the output dimensions. Embedded elements belong to the whole diagram.
+    pub fn append_at(&mut self, other: &Self, origin: Pt) {
+        self.elements.push(Element {
+            owner: Owner::Diagram,
+            primitive: Primitive::Path {
+                segments: rect(BoxF {
+                    x: origin.x,
+                    y: origin.y,
+                    w: other.width,
+                    h: other.height,
+                }),
+                fill: Some(other.background),
+                stroke: None,
+                clip: None,
+            },
+        });
+        self.elements.extend(other.elements.iter().map(|e| {
+            let mut primitive = e.primitive.clone();
+            translate(&mut primitive, origin);
+            if let Primitive::Path {
+                clip: Some(clip), ..
+            } = &mut primitive
+            {
+                clip.x += origin.x;
+                clip.y += origin.y;
+            }
+            Element {
+                owner: Owner::Diagram,
+                primitive,
+            }
+        }));
+    }
+}
+
 fn translate(primitive: &mut Primitive, d: Pt) {
     let shift = |p: &mut Pt| {
         p.x += d.x;

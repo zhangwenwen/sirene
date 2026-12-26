@@ -84,6 +84,28 @@ pub fn label_source(text: &str, markdown: bool) -> String {
     }
 }
 
+/// Rename a cluster without changing the id used by edges and project annotations.
+pub fn set_subgraph_title(src: &str, id: &str, title: &str) -> Option<TextEdit> {
+    let doc = Doc::new(src);
+    let group = doc.chart.subgraph(id)?;
+    if title.trim().is_empty() || group.title.text == normalize(title) {
+        return None;
+    }
+    let header = child(&doc.subgraph_syntax(group)?, SUBGRAPH_HEADER)?;
+    let title = label_source(title, group.title.markdown);
+    let edit = if let Some(shape) = child(&header, SHAPE) {
+        (span(shape.text_range()), format!("[{title}]"))
+    } else if let Some(label) = child(&header, LABEL) {
+        (span(label.text_range()), format!("{id} [{title}]"))
+    } else {
+        let end = usize::from(token(&header, IDENT)?.text_range().end());
+        (end..end, format!(" [{title}]"))
+    };
+    let edit = doc.finish(vec![edit])?;
+    let updated = Doc::new(&edit.apply(src)).chart;
+    (updated.subgraph(id)?.members == group.members).then_some(edit)
+}
+
 /// Sets the label of node `id`. `None` when there is no such node, its label comes from
 /// metadata, or the label is unchanged.
 pub fn set_node_label(src: &str, id: &str, label: &str) -> Option<TextEdit> {
@@ -587,6 +609,214 @@ pub fn direction_text(d: Direction) -> &'static str {
     }
 }
 
+/// Append a self-contained selection with fresh IDs instead of binding to existing nodes.
+pub fn paste_fragment(src: &str, part: &Flowchart) -> Option<TextEdit> {
+    use std::collections::HashMap;
+    let doc = Doc::new(src);
+    let mut used = doc.named();
+    let mut names = HashMap::new();
+    let mut next = 1;
+    for id in part
+        .nodes
+        .iter()
+        .map(|n| &n.id)
+        .chain(part.subgraphs.iter().map(|g| &g.id))
+    {
+        loop {
+            let name = format!("copy{next}");
+            next += 1;
+            if used.insert(name.clone()) {
+                names.insert(id.as_str(), name);
+                break;
+            }
+        }
+    }
+    let members: HashSet<_> = part
+        .subgraphs
+        .iter()
+        .flat_map(|s| s.members.iter())
+        .collect();
+    let mut stack: Vec<_> = part
+        .nodes
+        .iter()
+        .map(|n| &n.id)
+        .chain(part.subgraphs.iter().map(|s| &s.id))
+        .filter(|id| !members.contains(*id))
+        .map(|id| Some(id.as_str()))
+        .collect();
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    while let Some(entry) = stack.pop() {
+        let Some(id) = entry else {
+            lines.push("end".to_owned());
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        let name = names.get(id)?;
+        if let Some(group) = part.subgraph(id) {
+            let title = label_source(&group.title.text, group.title.markdown);
+            lines.push(format!("subgraph {name} [{title}]"));
+            if let Some(dir) = group.direction {
+                lines.push(format!("direction {}", direction_text(dir)))
+            }
+            stack.push(None);
+            stack.extend(group.members.iter().rev().map(|id| Some(id.as_str())));
+        } else {
+            let n = part.node(id)?;
+            let label = label_source(&n.label.text, n.label.markdown);
+            lines.push(if let Some((a, b)) = n.shape.delimiters() {
+                format!("{name}{a}{label}{b}")
+            } else {
+                format!("{name}[{label}]@{{ shape: {} }}", n.shape.name())
+            });
+        }
+    }
+    if seen.len() != names.len() || lines.is_empty() {
+        return None;
+    }
+    for e in &part.edges {
+        let from = names.get(e.from.as_str())?;
+        let to = names.get(e.to.as_str())?;
+        let label = e
+            .label
+            .as_ref()
+            .map(|l| format!("|{}|", label_source(&l.text, l.markdown)))
+            .unwrap_or_default();
+        lines.push(format!("{from} {}{label} {to}", stroke_text(e)));
+    }
+    let edit = doc.append(&lines.join(&format!("{}{}", doc.newline, doc.top_indent())));
+    let parsed = super::parse(&edit.apply(src)).lower();
+    (parsed.flowchart.nodes.len() == doc.chart.nodes.len() + part.nodes.len()
+        && parsed.flowchart.edges.len() == doc.chart.edges.len() + part.edges.len()
+        && parsed.flowchart.subgraphs.len() == doc.chart.subgraphs.len() + part.subgraphs.len()
+        && !parsed
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == crate::Severity::Error))
+    .then_some(edit)
+}
+
+/// Move a single node using an inert Mermaid comment.
+pub fn offset_node(src: &str, id: &str, dx: i32, dy: i32) -> Option<TextEdit> {
+    offset_nodes(src, &[(id.to_owned(), (dx, dy))])
+}
+
+/// Apply multiple relative moves with one parse and one undoable edit.
+pub fn offset_nodes(src: &str, moves: &[(String, (i32, i32))]) -> Option<TextEdit> {
+    use super::lower::{LIMIT, NODE_OFFSET, node_hints};
+    let doc = Doc::new(src);
+    let hints: std::collections::HashMap<_, _> = node_hints(&doc.root)
+        .map(|(token, id, _)| (id, span(token.text_range())))
+        .collect();
+    let mut edits = Vec::new();
+    let mut lines = Vec::new();
+    for (id, (dx, dy)) in moves {
+        doc.chart.node(id)?;
+        let (x, y) = doc
+            .chart
+            .subgraph_offsets
+            .get(id)
+            .copied()
+            .unwrap_or_default();
+        let x = x.saturating_add(*dx).clamp(-LIMIT, LIMIT);
+        let y = y.saturating_add(*dy).clamp(-LIMIT, LIMIT);
+        let hint = format!("{NODE_OFFSET}{id} {x} {y}");
+        if let Some(range) = hints.get(id.as_str()) {
+            edits.push((range.clone(), hint));
+        } else {
+            lines.push(hint);
+        }
+    }
+    if !lines.is_empty() {
+        let edit = doc.append(&lines.join(&format!("{}{}", doc.newline, doc.top_indent())));
+        edits.push((edit.range, edit.text));
+    }
+    doc.finish(edits)
+}
+
+/// Move an entire group without changing Mermaid membership or edge definitions.
+pub fn move_subgraph(src: &str, id: &str, dx: i32, dy: i32) -> Option<TextEdit> {
+    use super::lower::{LIMIT, OFFSET, offset_hint};
+    let doc = Doc::new(src);
+    let block = doc.subgraph_syntax(doc.chart.subgraph(id)?)?;
+    let hint = offset_hint(&block);
+    let (x, y) = hint.as_ref().map_or((0, 0), |h| h.1);
+    let x = x.saturating_add(dx).clamp(-LIMIT, LIMIT);
+    let y = y.saturating_add(dy).clamp(-LIMIT, LIMIT);
+    let line = format!("{OFFSET}{x} {y}");
+    if let Some((token, _)) = hint {
+        return doc.finish(vec![(span(token.text_range()), line)]);
+    }
+    doc.finish(vec![insert_offset(&doc, &block, line)?])
+}
+
+fn insert_offset(
+    doc: &Doc<'_>,
+    block: &SyntaxNode,
+    line: String,
+) -> Option<(Range<usize>, String)> {
+    let header = child(block, SUBGRAPH_HEADER)?;
+    let end = usize::from(header.text_range().end());
+    let rest = &doc.src[end..];
+    let sep = crate::lines::ws_len(rest);
+    let indent = doc.body_indent(block);
+    let nl = doc.newline;
+    let (at, text) = if rest[sep..].starts_with(';') {
+        (end + sep + 1, format!("{nl}{indent}{line}{nl}"))
+    } else {
+        (
+            end + crate::lines::line_len(rest),
+            format!("{nl}{indent}{line}"),
+        )
+    };
+    Some((at..at, text))
+}
+
+/// Replace only manual layout hints. The resulting edit can be undone as one step.
+pub fn arrange_groups(
+    src: &str,
+    offsets: &std::collections::BTreeMap<String, (i32, i32)>,
+) -> Option<TextEdit> {
+    use super::lower::{LIMIT, OFFSET, node_hints, offset_hint};
+    let doc = Doc::new(src);
+    let remove = |t: SyntaxToken| {
+        let mut r = span(t.text_range());
+        let start = src[..r.start].rfind('\n').map_or(0, |i| i + 1);
+        let end = src[r.end..].find('\n').map_or(src.len(), |i| r.end + i + 1);
+        if src[start..r.start].trim().is_empty() && src[r.end..end].trim().is_empty() {
+            r = start..end;
+        }
+        (r, String::new())
+    };
+    let mut edits: Vec<_> = node_hints(&doc.root)
+        .filter(|(_, id, _)| doc.chart.node(id).is_some())
+        .map(|(t, _, _)| remove(t))
+        .collect();
+    for group in &doc.chart.subgraphs {
+        let block = doc.subgraph_syntax(group)?;
+        let hint = offset_hint(&block);
+        let (x, y) = offsets.get(&group.id).copied().unwrap_or_default();
+        if x.abs_diff(0) > LIMIT as u32 || y.abs_diff(0) > LIMIT as u32 {
+            return None;
+        }
+        if (x, y) == (0, 0) {
+            if let Some((token, _)) = hint {
+                edits.push(remove(token));
+            }
+        } else {
+            let line = format!("{OFFSET}{x} {y}");
+            if let Some((token, _)) = hint {
+                edits.push((span(token.text_range()), line));
+            } else {
+                edits.push(insert_offset(&doc, &block, line)?);
+            }
+        }
+    }
+    doc.finish(edits)
+}
+
 /// Sets the direction of the diagram (`subgraph` `None`: the header's) or of a subgraph (its
 /// last `direction` statement, or a new one after its header). `None` when it already reads
 /// `dir` or there is no such subgraph.
@@ -884,8 +1114,38 @@ pub fn move_edge(src: &str, edge: usize, later: bool) -> Option<TextEdit> {
 /// edge touching a deleted node; edges sharing a stroke (`A & B --> C`) go together. `None`
 /// when nothing changes.
 pub fn delete(src: &str, nodes: &[&str], edges: &[usize]) -> Option<TextEdit> {
+    delete_items(&Doc::new(src), nodes, edges, None)
+}
+
+/// Remove an entire group and its descendants, including references outside the block.
+pub fn delete_subgraph(src: &str, id: &str) -> Option<TextEdit> {
     let doc = Doc::new(src);
+    let group = doc.chart.subgraph(id)?;
+    let block = doc.subgraph_syntax(group)?;
+    token(&block, END_KW)?;
+    let contents = super::analysis::fragment(&doc.chart, std::slice::from_ref(&group.id));
+    let ids: Vec<_> = contents
+        .nodes
+        .iter()
+        .map(|n| n.id.as_str())
+        .chain(contents.subgraphs.iter().map(|g| g.id.as_str()))
+        .collect();
+    delete_items(&doc, &ids, &[], Some(block))
+}
+
+fn delete_items(
+    doc: &Doc<'_>,
+    nodes: &[&str],
+    edges: &[usize],
+    block: Option<SyntaxNode>,
+) -> Option<TextEdit> {
+    let src = doc.src;
     let chart = &doc.chart;
+    let inside = |range| {
+        block
+            .as_ref()
+            .is_some_and(|b| b.text_range().contains_range(range))
+    };
     let mut dead: HashSet<&str> = nodes.iter().copied().collect();
     let dead_edges: HashSet<TextRange> = edges
         .iter()
@@ -897,7 +1157,8 @@ pub fn delete(src: &str, nodes: &[&str], edges: &[usize]) -> Option<TextEdit> {
         .edges
         .iter()
         .map(|e| {
-            dead_edges.contains(&e.range)
+            inside(e.range)
+                || dead_edges.contains(&e.range)
                 || dead.contains(e.from.as_str())
                 || dead.contains(e.to.as_str())
         })
@@ -910,12 +1171,23 @@ pub fn delete(src: &str, nodes: &[&str], edges: &[usize]) -> Option<TextEdit> {
     }
 
     let mut edits = Vec::new();
+    if let Some(b) = &block {
+        edits.push(doc.remove(b));
+        for (hint, id, _) in super::lower::node_hints(&doc.root) {
+            if dead.contains(id.as_str()) && !inside(hint.text_range()) {
+                edits.push((span(hint.text_range()), String::new()));
+            }
+        }
+    }
     let mut chains = Vec::new();
     // Ids mentioned so far, per enclosing subgraph (or root). A piece left as one bare node goes
     // when the node was already mentioned in the same scope, which keeps first mentions (node
     // order, and what later `class` and `style` statements apply to) and subgraph membership.
     let mut seen: HashSet<(String, TextRange)> = HashSet::new();
     for stmt in doc.root.descendants() {
+        if inside(stmt.text_range()) {
+            continue;
+        }
         match stmt.kind() {
             VERTEX_STMT => {
                 let mut chain = Chain::new(src, &stmt, &dead, &dead_edges);

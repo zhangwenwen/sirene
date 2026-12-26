@@ -1071,3 +1071,24 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn editing_group_titles_preserves_identity_and_links() {
+    for header in ["g", "g [Old]", "g [\"Old\"]", "Old title"] {
+        let src = format!("flowchart LR\nsubgraph {header}\nA --> B\nend\nB --> C\n");
+        let before = chart(&src);
+        let id = &before.subgraphs[0].id;
+        let result = flowchart::edit::set_subgraph_title(&src, id, "模块 [1]")
+            .unwrap()
+            .apply(&src);
+        let after = chart(&result);
+        assert_eq!(errors(&result), 0, "{result}");
+        assert_eq!(
+            after.subgraph(id).unwrap().title.text,
+            "模块 [1]",
+            "{result}"
+        );
+        assert_eq!(after.edges.len(), 2);
+        assert!(flowchart::edit::set_subgraph_title(&src, id, " ").is_none());
+    }
+}

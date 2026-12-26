@@ -1,6 +1,7 @@
 //! Mermaid flowchart parsing and lowering.
 
 mod agentflow;
+pub mod analysis;
 mod collapse;
 pub mod edit;
 mod entities;

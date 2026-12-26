@@ -20,6 +20,7 @@ mod journey;
 mod kanban;
 mod mathtext;
 mod mindmap;
+mod offsets;
 mod packet;
 mod paint;
 mod pie;

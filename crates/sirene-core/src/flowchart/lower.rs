@@ -14,6 +14,46 @@ use crate::lines::MAX_DEPTH;
 use crate::syntax::SyntaxKind::{self, *};
 use crate::syntax::{SyntaxNode, SyntaxToken};
 
+pub(super) const NODE_OFFSET: &str = "%% sirene-node ";
+
+pub(super) fn node_hints(
+    root: &SyntaxNode,
+) -> impl Iterator<Item = (SyntaxToken, String, (i32, i32))> {
+    root.descendants_with_tokens()
+        .filter(|e| e.kind() == COMMENT)
+        .filter_map(|e| {
+            let token = e.into_token()?;
+            let mut fields = token.text().strip_prefix(NODE_OFFSET)?.split_whitespace();
+            let id = fields.next()?.to_owned();
+            let x = fields.next()?.parse::<i32>().ok()?;
+            let y = fields.next()?.parse::<i32>().ok()?;
+            (fields.next().is_none()
+                && x.abs_diff(0) <= LIMIT as u32
+                && y.abs_diff(0) <= LIMIT as u32)
+                .then_some((token, id, (x, y)))
+        })
+}
+
+pub(super) const OFFSET: &str = "%% sirene-offset ";
+pub(super) const LIMIT: i32 = 100_000;
+
+// Only direct comments belong to this group. Descendants have their own offsets.
+pub(super) fn offset_hint(block: &SyntaxNode) -> Option<(SyntaxToken, (i32, i32))> {
+    block
+        .children_with_tokens()
+        .filter(|t| t.kind() == COMMENT)
+        .find_map(|t| {
+            let t = t.into_token()?;
+            let mut parts = t.text().strip_prefix(OFFSET)?.split_whitespace();
+            let x = parts.next()?.parse::<i32>().ok()?;
+            let y = parts.next()?.parse::<i32>().ok()?;
+            (parts.next().is_none()
+                && x.abs_diff(0) <= LIMIT as u32
+                && y.abs_diff(0) <= LIMIT as u32)
+                .then_some((t, (x, y)))
+        })
+}
+
 pub(crate) fn lower(root: &SyntaxNode) -> (Flowchart, Vec<Diagnostic>) {
     let mut l = Lowerer::default();
     for el in root.children_with_tokens() {
@@ -32,6 +72,11 @@ pub(crate) fn lower(root: &SyntaxNode) -> (Flowchart, Vec<Diagnostic>) {
         }
     }
     l.statements(root, false);
+    for (_, id, delta) in node_hints(root) {
+        if l.chart.node(&id).is_some() {
+            l.chart.subgraph_offsets.insert(id, delta);
+        }
+    }
     l.finish()
 }
 
@@ -736,6 +781,9 @@ impl Lowerer {
         let (members, direction) = self.statements(syntax, true);
         let meta = child(&header, METADATA).map(|m| self.metadata(&m));
         let id = explicit.unwrap_or_else(|| format!("subGraph{}", self.subgraph_count));
+        if let Some((_, offset)) = offset_hint(syntax) {
+            self.chart.subgraph_offsets.insert(id.clone(), offset);
+        }
         self.subgraph_count += 1;
 
         let mut kept = Vec::new();

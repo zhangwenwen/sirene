@@ -642,6 +642,8 @@ pub struct ClassDef {
 /// A lowered flowchart.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Flowchart {
+    /// Manual displacement from automatic layout, in unscaled scene pixels.
+    pub subgraph_offsets: std::collections::BTreeMap<String, (i32, i32)>,
     pub direction: Direction,
     pub title: Option<String>,
     /// The delimiters that make a formula in `title`: PlantUML's tags only (LEMB-2); Mermaid's
