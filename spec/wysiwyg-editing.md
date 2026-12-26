@@ -62,6 +62,11 @@ first Cancel.
 
 ## WYSIWY-7 New documents
 
+Choose **File → New Diagram** to open an example in its own window. Common Mermaid
+diagrams are listed first. **More Mermaid** and **PlantUML** offer additional examples,
+and **Graphviz DOT** opens a directed graph. Save As suggests the extension for the
+diagram language (`.mmd`, `.puml`, or `.dot`). The current project stays open.
+
 New (secondary-n) opens an Untitled document whose
 text is a starter flowchart: `flowchart TD` and one `A --> B` edge. Open (GUISHE-5) shows its
 first file in such a window while it is not edited.

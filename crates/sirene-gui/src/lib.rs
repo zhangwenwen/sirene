@@ -29,6 +29,7 @@ mod refusal;
 mod sequence;
 mod settings;
 mod shape_bar;
+mod starters;
 mod styles;
 mod viewer;
 mod workspace;
@@ -46,6 +47,7 @@ use gpui::component::input as text;
 use navigation::{PAN_FAR, PAN_STEP};
 use settings::{Appearance, Settings};
 use sirene_core::flowchart::{Arrow, Direction, Shape, Stroke};
+use starters::Starter;
 use viewer::Viewer;
 
 /// Turns a platform dialog's nested result into an explicit cancel, choice, or error.
@@ -343,6 +345,13 @@ pub(crate) struct OpenRecent {
     pub path: PathBuf,
 }
 
+/// Open a window with a new document that starts as `source`, from File > New Diagram.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = sirene, no_json)]
+pub(crate) struct NewDiagram {
+    pub source: &'static str,
+}
+
 /// Move the drawing by `x` and `y` screen pixels (the arrow keys show more of the side they
 /// point to, so the drawing moves the other way).
 #[derive(Clone, Copy, PartialEq, Debug, gpui::Action)]
@@ -445,6 +454,21 @@ pub(crate) fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+/// A small document of each diagram type to start from. The types less used are in submenus of
+/// their own, which keeps each short enough to show whole.
+fn new_menu() -> Menu {
+    let item = |(name, source): &Starter| MenuItem::action(*name, NewDiagram { source });
+    let items = |starters: &[Starter]| starters.iter().map(item).collect();
+    let mut all: Vec<MenuItem> = items(starters::MERMAID);
+    all.extend([
+        MenuItem::submenu(menu("More Mermaid", items(starters::MORE_MERMAID))),
+        MenuItem::separator(),
+        MenuItem::submenu(menu("PlantUML", items(starters::PLANTUML))),
+        item(&starters::DOT),
+    ]);
+    menu("New Diagram", all)
+}
+
 fn menu(name: &str, items: Vec<MenuItem>) -> Menu {
     Menu {
         name: name.to_owned().into(),
@@ -482,6 +506,7 @@ pub(crate) fn menus(recent: &[PathBuf]) -> Vec<Menu> {
             "File",
             vec![
                 MenuItem::action("New", New),
+                MenuItem::submenu(new_menu()),
                 MenuItem::action("New Workspace...", NewWorkspace),
                 MenuItem::action("New Project...", NewProject),
                 MenuItem::action("New Directory...", NewDirectory),
@@ -591,6 +616,9 @@ pub(crate) fn init(cx: &mut App) {
             }
         })
         .detach();
+    });
+    cx.on_action(|a: &NewDiagram, cx| {
+        open_or_report(Document::starting(a.source), cx);
     });
     cx.on_action(|_: &New, cx| {
         open_or_report(Document::untitled(), cx);
@@ -1110,10 +1138,12 @@ mod tests {
         };
         // macOS adds Hide sirene, Hide Others, and Show All, and keys for the first two.
         let mac = if cfg!(target_os = "macos") { 3 } else { 0 };
-        assert_eq!(all(&[]).len(), 61 + mac);
+        let templates =
+            starters::MERMAID.len() + starters::MORE_MERMAID.len() + starters::PLANTUML.len() + 1;
+        assert_eq!(all(&[]).len(), 61 + mac + templates);
         let recent = [PathBuf::from("/a.mmd"), PathBuf::from("/b/c.mmd")];
         let names = all(&recent);
-        assert_eq!(names.len(), 63 + mac);
+        assert_eq!(names.len(), 63 + mac + templates);
         assert!(names.contains(&"/b/c.mmd".to_owned()));
         assert_eq!(key_bindings().len(), 49 + mac / 3 * 2);
     }

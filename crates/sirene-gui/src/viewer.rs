@@ -1065,7 +1065,7 @@ impl Viewer {
         } else {
             match &self.doc.path {
                 Some(_) => self.doc.name(),
-                None => "diagram.mmd".to_owned(),
+                None => self.doc.suggested_name().to_owned(),
             }
         };
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));

@@ -7,6 +7,11 @@ opens these docs or the issue tracker, and sirene > About sirene shows the versi
 
 ## Starting Sirene
 
+Choose **File → New Diagram** to open an example in its own window. Common Mermaid
+diagrams are listed first. **More Mermaid** and **PlantUML** offer additional examples,
+and **Graphviz DOT** opens a directed graph. Save As suggests the extension for the
+diagram language (`.mmd`, `.puml`, or `.dot`). The current project stays open.
+
 Launch Sirene without a file to see **Recent Projects**. Click a project
 to resume it. Workspaces named `project.sirene` show their parent folder
 name and path. Choose **New Workspace** for a folder, **New Project** for
