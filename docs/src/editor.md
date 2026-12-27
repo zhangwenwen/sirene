@@ -49,8 +49,8 @@ spacing, and statement order are kept, and secondary-z undoes it.
 - Select: click a node or edge; shift-click adds or removes. Escape or a click on empty space
   clears the selection. Selecting one item highlights its source.
 - Rename: double-click an item, or press enter with one selected, to edit its label in place.
-  `<br>` is a line break. Enter applies, escape cancels; enter on an unchanged label changes
-  nothing. An empty edge label removes it.
+  `<br>` is a line break. Click elsewhere or press Enter to apply. Escape cancels.
+  Leaving an unchanged label makes no edit. An empty edge label removes it.
 - Add: secondary-shift-n adds a node labeled `New node`, linked from the selected node when
   there is one, and opens its label. Double-click empty space to add a node there.
 - Shape bar: in a flowchart, the buttons at the top left of the drawing add a node of that
@@ -160,8 +160,8 @@ Click **Canvas** at the lower left of the drawing. Try the two diagrams
 in `examples/architecture-diff.sirene`.
 
 - Double-click a project diagram or card title bar, or the title of an
-  expanded Mermaid subgraph, to edit the title in place. Enter saves the
-  new title. Escape or clicking elsewhere cancels. Renaming a project
+  expanded Mermaid subgraph, to edit the title in place. Click elsewhere or press Enter
+  to apply the new title. Escape cancels. Renaming a project
   object leaves the linked filename and document contents unchanged.
 - Cmd-double-click (Ctrl-double-click on other platforms) an expanded
   subgraph title to work inside it. Repeat on a
@@ -350,7 +350,7 @@ Open `sirene examples/attention.sirene` to compare a baseline with a depth atten
 3. The **Explorer** sidebar opens automatically. Click a diagram to center it and edit its
    source. The toolbar beside **Items** lets you add a Mermaid flowchart, duplicate the
    selected architecture, rename it or delete it. Hover over an icon for its label.
-   Double-click a diagram name to edit it in place and press Enter to finish.
+   Double-click a diagram name to edit it in place. Click elsewhere or press Enter to finish.
 4. Drag the title bars to arrange the diagrams. Click a diagram to edit its source.
 5. Save to store all diagrams, their positions, the active diagram and the current view.
    Panning, zooming or switching alone does not trigger a save prompt on close.

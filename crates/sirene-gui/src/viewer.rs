@@ -620,6 +620,7 @@ impl Viewer {
 
     /// Shows diagram block `i` of a Markdown file (WYSIWY-20).
     pub fn show_block(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_label(window, cx);
         if self.doc.show_block(i) {
             log::debug!("showing diagram {} of {}", i + 1, self.doc.name());
             if self.board.enabled() {
@@ -901,6 +902,7 @@ impl Viewer {
 
     /// Re-reads the file, asking first when that would drop unsaved edits.
     pub(crate) fn reload(&mut self, _: &Reload, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_label(window, cx);
         // An Untitled document has no file to re-read, so nothing to ask about.
         if self.doc.path.is_none() {
             return;
@@ -1043,6 +1045,7 @@ impl Viewer {
     /// Saves to the file, asking for one first when there is none, and asking before replacing
     /// changes made on disk (WYSIWY-4). Resolves to whether the document was written.
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.finish_label(window, cx);
         if self.doc.path.is_none() {
             return self.save_as(window, cx);
         }
@@ -1139,6 +1142,7 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
+        self.finish_label(window, cx);
         let dir = crate::dialog_dir(self.doc.path.as_deref());
         let name = if project {
             let stem = self
@@ -1323,6 +1327,7 @@ impl Viewer {
     /// Asks whether to save unsaved edits (WYSIWY-6). Resolves to whether the window may
     /// close.
     pub fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        self.finish_label(window, cx);
         if !self.doc.is_edited() {
             return Task::ready(true);
         }
@@ -1379,6 +1384,7 @@ impl Viewer {
 
     /// The platform asks before closing the window, e.g. from its title bar.
     pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.finish_label(window, cx);
         if !self.doc.is_edited() {
             return settings::save_on_exit(cx);
         }
@@ -1389,6 +1395,7 @@ impl Viewer {
     /// An unedited Untitled window shows the first chosen file itself; otherwise the app opens
     /// new windows.
     fn open(&mut self, _: &Open, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_label(window, cx);
         if !self.is_blank() {
             cx.propagate();
             return;

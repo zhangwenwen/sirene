@@ -134,8 +134,8 @@ as they exist. Clicking the drawing gives it focus.
 ## WYSIWY-10 Label editing
 
 Double-clicking a node or an edge, or Rename (enter) with one item selected, opens a text field
-over it holding its label, with line breaks shown as `<br>`. Enter applies the label (WYSIWY-8),
-turning `<br>` back into line breaks; escape or leaving the field cancels. Enter on the text the
+over it holding its label, with line breaks shown as `<br>`. Enter or leaving the field applies the label (WYSIWY-8),
+turning `<br>` back into line breaks; escape cancels. Enter on the text the
 field opened with makes no edit, so a label holding a literal `<br>` keeps it. An empty edge
 label removes the label.
 
@@ -663,8 +663,8 @@ Tests: `crates/sirene-gui/src/window_tests/drawing.rs`, `crates/sirene-gui/src/w
 
 The active Mermaid flowchart shows an editor-only minus or plus control at the
 upper right of each visible group. Click it to toggle. Double-click a folded body to expand it
-or an expanded title to edit it in place. Enter commits a nonempty title
-without changing the group ID. Escape and blur cancel. Cmd/Ctrl-double-click
+or an expanded title to edit it in place. Enter or leaving the field commits a nonempty title
+without changing the group ID. Escape cancels. Cmd/Ctrl-double-click
 the expanded title to focus its contents. Double-clicking ordinary empty space still adds a
 node. Preserve the control's screen position through relayout. Editor controls
 are excluded from exports. Project folds share the Outline setting. Other

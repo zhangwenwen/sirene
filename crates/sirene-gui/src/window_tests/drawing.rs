@@ -238,7 +238,7 @@ fn unchanged_labels_make_no_edit(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn leaving_the_field_cancels(cx: &mut TestAppContext) {
+fn leaving_the_field_commits_without_stealing_focus(cx: &mut TestAppContext) {
     let (viewer, cx) = open_src(cx, SRC);
     let a = center(&viewer, cx, &node("A"));
     double_click(cx, a);
@@ -249,7 +249,7 @@ fn leaving_the_field_cancels(cx: &mut TestAppContext) {
     // Clicking the source pane closes the field and leaves focus in the pane.
     click(cx, point(px(100.0), px(100.0)), Modifiers::none());
     assert_eq!(field(&viewer, cx), None);
-    assert_eq!(source(&viewer, cx), SRC);
+    assert_eq!(source(&viewer, cx), SRC.replace("Alpha", "changed"));
     let editor = viewer.read_with(cx, |v, _| v.source.clone());
     assert!(cx.update(|window, cx| editor.read(cx).focus_handle(cx).is_focused(window)));
 }

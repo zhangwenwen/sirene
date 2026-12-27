@@ -1069,6 +1069,27 @@ fn double_click_tile_edits_only_its_title(cx: &mut TestAppContext) {
         c.run_until_parked();
         assert_eq!(name(c), original);
     }
+    let [a, b] = v.read_with(c, |v, _| {
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        [0, 1].map(|i| camera.map(v.board.tiles[i].origin) + point(px(32.), px(-15.)) * v.zoom)
+    });
+    super::drawing::double_click(c, a);
+    c.simulate_input("修改标题");
+    c.simulate_click(b, Modifiers::none());
+    c.run_until_parked();
+    v.read_with(c, |v, _| {
+        let p = v.doc.project.as_ref().unwrap();
+        assert_eq!(p.active, 1);
+        assert_eq!(p.graphs[0].name, "修改标题");
+        assert_eq!(p.graphs[1].name, "Note");
+    });
+    super::drawing::double_click(c, b);
+    c.simulate_input("笔记标题");
+    c.dispatch_action(Save);
+    c.run_until_parked();
+    let saved = Document::open(&path).project.unwrap();
+    assert_eq!(saved.graphs[1].name, "笔记标题");
+    assert_eq!(saved.graphs[1].source, "Hello");
 }
 
 #[gpui::test]

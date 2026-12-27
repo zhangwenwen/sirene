@@ -330,8 +330,8 @@ fullscreen session and respond to the system leaving fullscreen.
 ### Canvas tools
 
 Double-click a project tile header to rename the diagram or card in place,
-including in fullscreen. Enter commits a nonempty title as one undoable
-change. Escape and blur discard edits. Keep the file path and body intact.
+including in fullscreen. Enter or leaving the field commits a nonempty title as one undoable
+change. Escape discards edits. Keep the file path and body intact.
 Cmd/Ctrl-double-click an expanded cluster title for an isolated view with a camera
 stack. Breadcrumbs and Escape return to earlier views. Shift-drag from empty
 space selects enclosed nodes of the active flowchart. Option-drag translates

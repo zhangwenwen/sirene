@@ -1557,17 +1557,12 @@ impl Viewer {
                 s.select_all(window, cx);
             });
         });
-        let subscription = cx.subscribe_in(&input, window, |v, _, e: &InputEvent, window, cx| {
-            match e {
+        let subscription =
+            cx.subscribe_in(&input, window, |v, _, e: &InputEvent, window, cx| match e {
                 InputEvent::PressEnter { .. } => v.commit_label(window, cx),
-                // Focus has moved on; leave it there.
-                InputEvent::Blur => {
-                    v.label = None;
-                    cx.notify();
-                }
+                InputEvent::Blur => v.finish_label(window, cx),
                 InputEvent::Change | InputEvent::Focus => {}
-            }
-        });
+            });
         self.label = Some(LabelEdit {
             target,
             input,
@@ -1580,12 +1575,23 @@ impl Viewer {
 
     /// Applies the label field's text and closes it.
     pub fn commit_label(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_label(true, window, cx);
+        window.focus(&self.drawing_focus, cx);
+    }
+
+    /// Commit without stealing focus from the next editor or canvas object.
+    pub(crate) fn finish_label(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_label(false, window, cx);
+    }
+
+    fn apply_label(&mut self, explicit: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(label) = self.label.take() else {
             return;
         };
         let value = label.input.read(cx).value();
-        if !label.member && *value == *label.initial {
-            window.focus(&self.drawing_focus, cx);
+        // A class member field starts with a proposed declaration. Only Enter
+        // should insert that placeholder when the user has not edited it.
+        if !(explicit && label.member) && *value == *label.initial {
             cx.notify();
             return;
         }
@@ -1642,7 +1648,6 @@ impl Viewer {
                 }
             }
         }
-        window.focus(&self.drawing_focus, cx);
         cx.notify();
     }
 
