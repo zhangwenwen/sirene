@@ -740,6 +740,8 @@ pub fn paste_fragment(src: &str, part: &Flowchart) -> Option<TextEdit> {
             }
         }
     }
+    let groups: HashMap<_, _> = part.subgraphs.iter().map(|g| (g.id.as_str(), g)).collect();
+    let nodes: HashMap<_, _> = part.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let members: HashSet<_> = part
         .subgraphs
         .iter()
@@ -751,6 +753,7 @@ pub fn paste_fragment(src: &str, part: &Flowchart) -> Option<TextEdit> {
         .map(|n| &n.id)
         .chain(part.subgraphs.iter().map(|s| &s.id))
         .filter(|id| !members.contains(*id))
+        .rev()
         .map(|id| Some(id.as_str()))
         .collect();
     let mut lines = Vec::new();
@@ -764,7 +767,7 @@ pub fn paste_fragment(src: &str, part: &Flowchart) -> Option<TextEdit> {
             continue;
         }
         let name = names.get(id)?;
-        if let Some(group) = part.subgraph(id) {
+        if let Some(group) = groups.get(id) {
             let title = label_source(&group.title.text, group.title.markdown);
             lines.push(format!("subgraph {name} [{title}]"));
             if let Some(dir) = group.direction {
@@ -773,7 +776,7 @@ pub fn paste_fragment(src: &str, part: &Flowchart) -> Option<TextEdit> {
             stack.push(None);
             stack.extend(group.members.iter().rev().map(|id| Some(id.as_str())));
         } else {
-            let n = part.node(id)?;
+            let n = nodes.get(id)?;
             let label = label_source(&n.label.text, n.label.markdown);
             lines.push(if let Some((a, b)) = n.shape.delimiters() {
                 format!("{name}{a}{label}{b}")

@@ -1330,3 +1330,78 @@ fn marquee_moves_nodes_as_one_change(cx: &mut TestAppContext) {
     c.run_until_parked();
     assert_eq!(source(&v, c), SRC);
 }
+
+#[gpui::test]
+fn drawing_clipboard_pastes_nodes_and_internal_edges_across_windows(cx: &mut TestAppContext) {
+    let (a, c) = open_src(
+        cx,
+        "flowchart LR\nA[Alpha] -->|yes| B{Beta}\nB --> C[Outside]\n",
+    );
+    let first = center(&a, c, &node("A"));
+    click(c, first, Modifiers::none());
+    let second = center(&a, c, &node("B"));
+    click(
+        c,
+        second,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    keys(c, &format!("{SECONDARY}-c"));
+    let text = c.read_from_clipboard().and_then(|i| i.text()).unwrap();
+    assert!(
+        text.contains("Alpha")
+            && text.contains("Beta")
+            && text.contains("yes")
+            && !text.contains("Outside"),
+        "{text}"
+    );
+    let original = "flowchart TD\ncopy1[Original]\n";
+    let (b, c) = common::open_another(cx, Document::from_source(None, original.to_owned()));
+    c.update(|w, _| w.activate_window());
+    let target = center(&b, c, &node("copy1"));
+    click(c, target, Modifiers::none());
+    keys(c, &format!("{SECONDARY}-v"));
+    assert_eq!(selection(&b, c), [node("copy2"), node("copy3")]);
+    b.read_with(c, |v, _| {
+        let chart = &v.doc.chart;
+        assert_eq!(chart.nodes.len(), 3);
+        assert_eq!(chart.node("copy2").unwrap().label.text, "Alpha");
+        assert_eq!(chart.node("copy3").unwrap().label.text, "Beta");
+        assert_eq!(chart.edges.len(), 1);
+        assert_eq!(chart.edges[0].from, "copy2");
+        assert_eq!(chart.edges[0].to, "copy3");
+        assert_eq!(chart.edges[0].label.as_ref().unwrap().text, "yes");
+    });
+    keys(c, &format!("{SECONDARY}-v"));
+    assert_eq!(selection(&b, c), [node("copy4"), node("copy5")]);
+    keys(c, &format!("{SECONDARY}-z {SECONDARY}-z"));
+    assert_eq!(source(&b, c), original);
+    c.write_to_clipboard(gpui::ClipboardItem::new_string("plain text".into()));
+    keys(c, &format!("{SECONDARY}-v"));
+    assert_eq!(source(&b, c), original);
+    c.write_to_clipboard(gpui::ClipboardItem::new_string("Q[External]".into()));
+    keys(c, &format!("{SECONDARY}-v"));
+    assert_eq!(selection(&b, c), [node("copy2")]);
+    keys(c, &format!("{SECONDARY}-c {SECONDARY}-v"));
+    assert_eq!(selection(&b, c), [node("copy3")]);
+    assert_eq!(
+        b.read_with(c, |v, _| v
+            .doc
+            .chart
+            .node("copy3")
+            .unwrap()
+            .label
+            .text
+            .clone()),
+        "External"
+    );
+    keys(c, &format!("{SECONDARY}-z"));
+    c.write_to_clipboard(gpui::ClipboardItem::new_string("Q[External]".into()));
+    let at = center(&b, c, &node("copy2"));
+    double_click(c, at);
+    keys(c, &format!("{SECONDARY}-v"));
+    assert_eq!(field(&b, c).as_deref(), Some("Q[External]"));
+    assert_eq!(b.read_with(c, |v, _| v.doc.chart.nodes.len()), 2);
+}

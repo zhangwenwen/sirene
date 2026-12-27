@@ -678,8 +678,10 @@ documents keep per-block folds in the window only.
 - Alt/Option-drag moves a node. Normal drag still connects. A Mermaid comment
   `%% sirene-node ID X Y` records displacement in scene units. Reconnect incident
   links and enlarge enclosing groups. Escape cancels and Undo restores the edit.
-- The drawing menu copies a group or selected nodes and internal edges within the
-  window. Paste assigns fresh IDs and inserts the fragment as one source edit.
+- Drawing Copy and Paste use the system clipboard for Mermaid flowcharts.
+  Copy a group or selected nodes and their internal edges as Mermaid text.
+  Paste across windows assigns fresh IDs and selects the inserted nodes in
+  one undoable edit. Label and source fields retain text clipboard behavior.
 - A group can be pinned for comparison against another group. Match inside each
   scope only. Provide a side-by-side alignment action for comparison.
 - An interactive board overview shows diagram extents and the viewport. Jump or

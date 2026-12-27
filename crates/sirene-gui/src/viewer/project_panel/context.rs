@@ -73,11 +73,6 @@ pub(in crate::viewer) fn explorer_menu(
                 && sirene_core::diagram::Kind::of_lang(&g.source, Some(g.lang()))
                     == sirene_core::diagram::Kind::Flowchart
             {
-                if v.fragment.is_some() {
-                    menu = menu.item(item("Paste Module", |v, w, cx| {
-                        v.paste_fragment(&crate::menu::PasteFragment, w, cx)
-                    }));
-                }
                 menu = menu.separator();
                 if v.inspection.baseline == Some(*i) {
                     menu = menu.item(item("Clear Comparison", |v, _, _| {
@@ -94,7 +89,10 @@ pub(in crate::viewer) fn explorer_menu(
                 menu = menu
                     .item(item("Layout Subgraphs", Viewer::arrange_groups))
                     .item(item("Fold All", |v, w, cx| v.fold_all(true, w, cx)))
-                    .item(item("Expand All", |v, w, cx| v.fold_all(false, w, cx)));
+                    .item(item("Expand All", |v, w, cx| v.fold_all(false, w, cx)))
+                    .item(item("Paste Module", |v, w, cx| {
+                        v.paste_fragment(&crate::menu::PasteFragment, w, cx)
+                    }));
             }
             menu = menu
                 .separator()

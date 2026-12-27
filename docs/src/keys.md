@@ -36,6 +36,7 @@ Select All act on that text instead.
 
 | Keys | Action |
 |---|---|
+| secondary-c / secondary-v (drawing) | Copy selected Mermaid flowchart nodes and paste as new nodes |
 | secondary-shift-n | Add a node, linked from the selected node |
 | enter (drawing) | Edit the selected item's label |
 | backspace, delete (drawing) | Delete selected items. Click empty space inside a Mermaid subgraph to delete it with all its contents, or click a project tile title to remove the entire diagram or card and its links. The last tile and external files are kept. Escape cancels selection. Undo restores the deletion. |

@@ -232,9 +232,7 @@ pub(crate) fn build(
                     menu = menu.menu("Compare Subgraph", Box::new(CompareGroup));
                 }
             }
-            if viewer.read(cx).fragment.is_some() {
-                menu = menu.menu("Paste Module", Box::new(PasteFragment));
-            }
+            menu = menu.menu("Paste Module", Box::new(PasteFragment));
             if !chart.subgraphs.is_empty() {
                 menu = menu.menu("Layout Subgraphs", Box::new(LayoutGroups));
             }
@@ -254,9 +252,7 @@ pub(crate) fn build(
         menu = node_items(menu, &nodes, &chart, window, cx);
         if viewer.read(cx).doc.takes_shapes() {
             menu = menu.separator().menu("Copy Module", Box::new(CopyFragment));
-            if viewer.read(cx).fragment.is_some() {
-                menu = menu.menu("Paste Module", Box::new(PasteFragment));
-            }
+            menu = menu.menu("Paste Module", Box::new(PasteFragment));
         }
         menu = layout_items(menu, &nodes, &chart, &src, window, cx);
     }

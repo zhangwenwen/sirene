@@ -473,13 +473,16 @@ matches. Trace and Diff colors are temporary and excluded from exports.
   creates a connection. Escape cancels the drag. Undo restores the previous
   position. Delete the corresponding `%% sirene-node ID X Y` comment to reset
   a node to automatic layout. Routes may intersect unrelated nodes.
-- Select nodes with Shift-click, then right-click and choose **Copy Module**.
-  For a whole group, right-click its frame and choose **Copy Subgraph**.
-  Switch diagrams in the same window and right-click an empty area inside the
-  destination diagram to **Paste Module**. Paste creates fresh IDs in one
-  undoable edit. The window keeps a structural copy including labels, shapes,
-  nested groups and internal links. External links, custom styles and manual
-  offsets are omitted. The system clipboard is untouched.
+- Click a Mermaid flowchart node. Shift-click to add others. Press **Cmd+C**
+  (Ctrl+C on other platforms) or choose **Copy Module**. To copy a whole
+  group, right-click its frame and choose **Copy Subgraph**.
+- Click the destination flowchart, even in another window. Press **Cmd+V**
+  (Ctrl+V) or choose **Paste Module**. Each paste selects the new nodes,
+  assigns fresh IDs and can be undone in one step. The system clipboard
+  holds Mermaid text with labels, shapes, nested groups and internal links.
+  External links, custom styles and manual offsets are omitted.
+- You can also paste Mermaid flowchart text such as `A[Input] --> B[Output]`
+  directly on the drawing. In source and label fields the shortcuts edit text.
 - Click or drag in the bottom-right minimap to navigate a board or a drawing
   larger than the viewport. The outlined rectangle shows the visible area.
   Use **View > Show or Hide Minimap** (secondary-shift-m) to move it out of

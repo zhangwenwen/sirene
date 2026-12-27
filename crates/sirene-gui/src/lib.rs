@@ -455,6 +455,8 @@ pub(crate) fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-up", Pan::new(0.0, PAN_FAR), Some("Drawing")),
         KeyBinding::new("down", Pan::new(0.0, -PAN_STEP), Some("Drawing")),
         KeyBinding::new("shift-down", Pan::new(0.0, -PAN_FAR), Some("Drawing")),
+        KeyBinding::new(secondary!("c"), text::Copy, Some("Drawing")),
+        KeyBinding::new(secondary!("v"), text::Paste, Some("Drawing")),
         KeyBinding::new(secondary!("a"), SelectAll, Some("Drawing")),
         KeyBinding::new("tab", SelectNext, Some("Drawing")),
         KeyBinding::new("shift-tab", SelectPrevious, Some("Drawing")),
@@ -1252,6 +1254,6 @@ mod tests {
         let names = all(&recent);
         assert_eq!(names.len(), 72 + mac + templates);
         assert!(names.contains(&"/b/c.mmd".to_owned()));
-        assert_eq!(key_bindings().len(), 51 + mac / 3 * 2);
+        assert_eq!(key_bindings().len(), 53 + mac / 3 * 2);
     }
 }

@@ -453,12 +453,21 @@ impl Viewer {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.copy_nodes(true, cx);
+    }
+
+    pub(super) fn copy_nodes(&mut self, from_menu: bool, cx: &mut Context<Self>) {
         if !self.doc.takes_shapes() {
             return;
         }
         let mut ids = self.selected_nodes();
+        let group = if from_menu {
+            self.menu_subgraph.as_ref()
+        } else {
+            None
+        };
         if ids.is_empty()
-            && let Some(id) = &self.menu_subgraph
+            && let Some(id) = group.or(self.selected_subgraph.as_ref())
         {
             ids.push(id.clone());
         }
@@ -466,12 +475,18 @@ impl Viewer {
             return;
         }
         let part = analysis::fragment(&self.doc.chart, &ids);
+        let header = "flowchart TD\n";
+        let Some(edit) = sirene_core::flowchart::edit::paste_fragment(header, &part) else {
+            self.notice = Some("Cannot copy this selection as Mermaid".into());
+            cx.notify();
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(edit.apply(header)));
         self.notice = Some(format!(
             "Copied {} nodes and {} links",
             part.nodes.len(),
             part.edges.len()
         ));
-        self.fragment = Some(part);
         cx.notify();
     }
 
@@ -484,8 +499,16 @@ impl Viewer {
         if !self.doc.takes_shapes() {
             return;
         }
-        let Some(part) = &self.fragment else { return };
-        let Some(edit) = sirene_core::flowchart::edit::paste_fragment(&self.doc.source, part)
+        let Some(part) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .and_then(|text| clipboard_flowchart(&text))
+        else {
+            self.notice = Some("Copy flowchart nodes or Mermaid flowchart text first".into());
+            cx.notify();
+            return;
+        };
+        let Some(edit) = sirene_core::flowchart::edit::paste_fragment(&self.doc.source, &part)
         else {
             self.notice = Some("Cannot paste this module into the current flowchart".into());
             cx.notify();
@@ -502,6 +525,15 @@ impl Viewer {
             .map(|n| Item::Node(n.id.clone()))
             .collect();
         self.select(added, cx);
+        if let Some(first) = self.selection.first().cloned() {
+            self.reveal(&first, w, cx);
+        }
+        self.notice = Some(format!(
+            "Pasted {} nodes and {} links",
+            part.nodes.len(),
+            part.edges.len()
+        ));
+        w.focus(&self.drawing_focus, cx);
     }
 }
 
@@ -629,4 +661,39 @@ impl Viewer {
         });
         cx.notify();
     }
+}
+
+/// Only interpret explicit flowcharts or recognizable node/edge snippets.
+/// Plain prose must not silently become a new node.
+fn clipboard_flowchart(text: &str) -> Option<sirene_core::flowchart::Flowchart> {
+    let text = text.trim();
+    let text = if let Some(fenced) = text.strip_prefix("```mermaid") {
+        fenced.strip_suffix("```")?.trim()
+    } else {
+        text
+    };
+    let src;
+    let text = if matches!(text.split_whitespace().next(), Some("flowchart" | "graph")) {
+        text
+    } else {
+        if !text.contains(['[', '(', '{'])
+            && !text.contains("--")
+            && !text.contains("-.")
+            && !text.contains("==")
+        {
+            return None;
+        }
+        src = format!("flowchart TD\n{text}\n");
+        &src
+    };
+    let parsed = sirene_core::flowchart::parse(text).lower();
+    if parsed
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == sirene_core::Severity::Error)
+        || parsed.flowchart.nodes.is_empty()
+    {
+        return None;
+    }
+    Some(parsed.flowchart)
 }

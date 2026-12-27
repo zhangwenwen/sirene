@@ -92,7 +92,6 @@ pub struct Viewer {
     pub(crate) drag: Option<Drag>,
     pub(crate) hide_map: bool,
     /// The subgraph the right-click menu was opened on (WYSIWY-16).
-    pub(crate) fragment: Option<sirene_core::flowchart::Flowchart>,
     pub menu_subgraph: Option<String>,
     /// The styles panel beside the drawing, and whether it is shown (WYSIWY-17).
     pub styles: Entity<StylePanel>,
@@ -305,7 +304,6 @@ impl Viewer {
             label: None,
             drag: None,
             hide_map: false,
-            fragment: None,
             menu_subgraph: None,
             styles,
             show_styles: false,
@@ -1712,6 +1710,20 @@ impl Render for Viewer {
             .id("drawing")
             .track_focus(&self.drawing_focus)
             .key_context("Drawing")
+            .on_action(cx.listener(|v, _: &text::Copy, w, cx| {
+                if v.drawing_focus.is_focused(w) && v.doc.takes_shapes() {
+                    v.copy_nodes(false, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|v, _: &text::Paste, w, cx| {
+                if v.drawing_focus.is_focused(w) && v.doc.takes_shapes() {
+                    v.paste_fragment(&crate::menu::PasteFragment, w, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::deselect))
