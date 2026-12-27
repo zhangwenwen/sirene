@@ -281,6 +281,109 @@ pub fn set_edge_line(src: &str, edge: usize, line: Line) -> Option<TextEdit> {
     doc.finish(vec![(start..end, text)])
 }
 
+/// Change one endpoint while keeping declarations, chain neighbors and
+/// linkStyle indices. A shared stroke is expanded in its original order.
+pub fn reconnect_edge(src: &str, index: usize, start: bool, id: &str) -> Option<TextEdit> {
+    let doc = Doc::new(src);
+    let chart = &doc.chart;
+    let edge = chart.edges.get(index)?;
+    let old = if start { &edge.from } else { &edge.to };
+    if old == id || (chart.node(id).is_none() && chart.subgraph(id).is_none()) {
+        return None;
+    }
+    let syntax = doc.edge_syntax(edge)?;
+    let stmt = syntax.parent()?;
+    let parts: Vec<_> = stmt.children().collect();
+    let pos = parts.iter().position(|n| *n == syntax)?;
+    let group = parts.get(if start { pos.checked_sub(1)? } else { pos + 1 })?;
+    if group.kind() != NODE_GROUP {
+        return None;
+    }
+    let range = span(group.text_range());
+    let edit = if doc.shares_stroke(edge) {
+        let mut lines = Vec::new();
+        let mut edges = chart
+            .edges
+            .iter()
+            .enumerate()
+            .skip_while(|(_, e)| e.range.start() < stmt.text_range().start())
+            .peekable();
+        for part in &parts {
+            match part.kind() {
+                NODE_GROUP => lines.extend(
+                    part.children()
+                        .filter(|n| n.kind() == NODE)
+                        .map(|n| n.text().to_string()),
+                ),
+                EDGE => {
+                    let stroke = part.text_range();
+                    let mut count = 0;
+                    while let Some((i, e)) = edges.next_if(|(_, e)| e.range == stroke) {
+                        count += 1;
+                        if count > 1 && e.id.is_some() {
+                            return None;
+                        }
+                        let a = if i == index && start { id } else { &e.from };
+                        let b = if i == index && !start { id } else { &e.to };
+                        lines.push(format!("{a} {} {b}", part.text()));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        doc.finish(vec![(span(stmt.text_range()), lines.join("; "))])?
+    } else {
+        let original = &src[range.clone()];
+        let shared = if start {
+            pos > 1
+        } else {
+            pos + 2 < parts.len()
+        };
+        let keep = shared
+            || original.trim() != old
+            || chart.node(old).is_some_and(|n| n.mentions.len() == 1);
+        let replacement = match (start, keep) {
+            (true, true) => format!("{original}; {id}"),
+            (false, true) => format!("{id}; {original}"),
+            _ => id.to_owned(),
+        };
+        let text = if !start
+            && src[..range.start].ends_with(['-', '=', '~', '.'])
+            && id.starts_with(['o', 'x'])
+        {
+            format!(" {replacement}")
+        } else {
+            replacement
+        };
+        doc.finish(vec![(range, text)])?
+    };
+    // Refuse ambiguous spellings instead of silently changing a different edge.
+    let out = edit.apply(src);
+    let next = Doc::new(&out).chart;
+    let ids: HashSet<_> = next.nodes.iter().map(|n| &n.id).collect();
+    if next.edges.len() != chart.edges.len()
+        || next.nodes.len() != chart.nodes.len()
+        || chart.nodes.iter().any(|n| !ids.contains(&n.id))
+    {
+        return None;
+    }
+    for (i, (a, b)) in chart.edges.iter().zip(&next.edges).enumerate() {
+        let from = if i == index && start { id } else { &a.from };
+        let to = if i == index && !start { id } else { &a.to };
+        if b.from != from
+            || b.to != to
+            || b.id != a.id
+            || b.stroke != a.stroke
+            || b.start != a.start
+            || b.end != a.end
+            || b.label.as_ref().map(|l| &l.text) != a.label.as_ref().map(|l| &l.text)
+        {
+            return None;
+        }
+    }
+    Some(edit)
+}
+
 /// Reverses edge `edge`: `A --> B` becomes `B --> A`. An edge alone in its statement swaps its
 /// ends in place; one in a chain is taken out (as `delete` does) and written reversed as its own
 /// statement at the end. `None` when there is no such edge, it shares its stroke with others
@@ -1909,6 +2012,38 @@ mod tests {
             .iter()
             .map(|e| (e.from.clone(), e.to.clone(), e.start, e.end))
             .collect()
+    }
+
+    #[test]
+    fn reconnect_preserves_chain_declarations_and_shared_strokes() {
+        for (src, i, start) in [
+            (
+                "flowchart LR\nA[Alpha] -.->|yes| B{Beta} --> C\nD\nlinkStyle 0 stroke:red\n",
+                0,
+                false,
+            ),
+            ("flowchart LR\nA --> B{Beta} e@==> C\nD\n", 1, true),
+            ("flowchart LR\nA & B -->|test| C\nD\n", 1, true),
+            ("flowchart LR\nA --> B & C\nD\n", 0, false),
+        ] {
+            let result = reconnect_edge(src, i, start, "D")
+                .unwrap_or_else(|| panic!("{src}"))
+                .apply(src);
+            let chart = Doc::new(&result).chart;
+            assert_eq!(chart.edges.len(), 2);
+            assert_eq!(
+                if start {
+                    &chart.edges[i].from
+                } else {
+                    &chart.edges[i].to
+                },
+                "D"
+            );
+            if src.contains("Beta") {
+                assert_eq!(chart.node("B").unwrap().label.text, "Beta");
+            }
+            assert!(reconnect_edge(src, i, start, "missing").is_none());
+        }
     }
 
     #[test]

@@ -109,6 +109,11 @@ fn points(from: Bounds<Pixels>, to: Bounds<Pixels>, style: LinkRoute) -> [P; 4] 
     }
 }
 
+pub(super) fn handles(a: Bounds<Pixels>, b: Bounds<Pixels>, style: Style) -> [P; 2] {
+    let [start, _, _, end] = points(a, b, style.route);
+    [start, end]
+}
+
 pub(super) fn draw(
     from: Bounds<Pixels>,
     to: Bounds<Pixels>,

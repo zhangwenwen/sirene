@@ -332,6 +332,21 @@ their new peers. Backspace and Delete remove selected objects from the
 project, which must retain at least one object. Undo reverses a batch in
 one step. Escape or the selected count clears the selection.
 
+### Reconnect a line
+
+Click one Mermaid flowchart edge or project link. Drag the hollow circle
+to change its start, or the solid circle to change its end. Release over
+the highlighted target. Escape or releasing outside a valid target cancels.
+Undo and redo treat a reconnection as one edit.
+
+- Within a flowchart, drop on a node or subgraph. The original nodes,
+  direction, label and line style are kept. A chain may split into separate
+  statements so the other connections stay intact.
+- Between project objects, drop on a title bar to attach to the entire object,
+  on a note card, or on a flowchart node or group for a precise anchor.
+  The link retains its reference or annotation type. Both ends must belong
+  to different objects. Duplicate links are refused.
+
 ### Project link curves
 
 Links between canvas objects use smooth curves. Drag a card above, below

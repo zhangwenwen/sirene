@@ -964,6 +964,15 @@ impl Board {
             .rev()
             .find(|&i| self.tiles[i].port(camera).contains(&p))
     }
+    pub(crate) fn link_handles(
+        &self,
+        (i, k): (usize, usize),
+        camera: &Placement,
+    ) -> Option<[Screen; 2]> {
+        let link = self.tiles.get(i)?.links.iter().find(|l| l.index == k)?;
+        let (a, b) = self.ends(i, link, camera)?;
+        Some(curve::handles(a, b, self.style))
+    }
     pub(crate) fn link_hit(&self, p: Screen, camera: &Placement) -> Option<(usize, usize)> {
         for (i, t) in self.tiles.iter().enumerate().rev() {
             for l in t.links.iter().rev() {

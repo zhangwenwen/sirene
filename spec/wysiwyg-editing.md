@@ -690,3 +690,12 @@ node and subgraph displacements and use the automatic graph layout for connected
 content. When the flowchart consists of independent outer groups, pack them
 using their rendered dimensions. Keep nested membership, edges, ordinary
 comments and fold state. Apply layout hints as a single undoable source edit.
+
+## Reconnecting edges
+
+A single selected editable Mermaid flowchart edge or project link exposes
+two screen-sized handles. Drag one end to a node or group, or a project
+link end to another diagram or card. Preserve the opposite end, direction,
+label and style. Keep declarations and neighboring edges intact. A release
+off target, duplicate project link or Escape leaves the original intact.
+One successful drag is one undoable change. Handles are editor-only.

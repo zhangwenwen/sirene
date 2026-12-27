@@ -1629,3 +1629,94 @@ fn batch_popup_exports_png_and_escape_clears_selection(cx: &mut TestAppContext) 
     c.run_until_parked();
     assert!(v.read_with(c, |v, _| v.tiles_selected.is_empty()));
 }
+
+#[gpui::test]
+fn reconnect_selected_project_link_at_either_end(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (v, c) = open(cx, batch_fixture(dir.path()));
+    let graphs = |c: &mut gpui::VisualTestContext| {
+        v.read_with(c, |v, _| v.doc.project.as_ref().unwrap().graphs.clone())
+    };
+    let original = graphs(c);
+    let (node, header) = v.update(c, |v, cx| {
+        v.wire = Some((1, 0));
+        cx.notify();
+        let camera = Board::camera(v.frame(), v.zoom, v.pan);
+        let tile = &v.board.tiles[2];
+        let (a, b) = tile
+            .scene
+            .bounds(sirene_core::scene::Owner::Node(0))
+            .unwrap();
+        let node =
+            camera.map(tile.origin) + point(px((a.x + b.x) * 0.5), px((a.y + b.y) * 0.5)) * v.zoom;
+        let header = camera.map(v.board.tiles[0].origin) + point(px(25.), px(-15.)) * v.zoom;
+        (node, header)
+    });
+    c.run_until_parked();
+    let handles = |c: &mut gpui::VisualTestContext| {
+        v.update_in(c, |v, w, _| v.connection_handles(w).unwrap())
+    };
+    let [a, b] = handles(c);
+    drag_link(c, b, header);
+    assert_eq!(graphs(c), original);
+    drag_link(c, a, node);
+    let first = graphs(c);
+    assert!(first[1].links.is_empty());
+    assert_eq!(first[2].links[1].node.as_deref(), Some("Z"));
+    assert_eq!(first[2].links[1].target, 1);
+    assert_eq!(first[2].links[1].kind, "annotation");
+    let end = handles(c)[1];
+    let note = v.read_with(c, |v, _| {
+        Board::camera(v.frame(), v.zoom, v.pan).map(v.board.tiles[1].origin)
+            + point(px(30.), px(10.)) * v.zoom
+    });
+    drag_link(c, end, note);
+    let second = graphs(c);
+    assert_eq!(second[2].links[1].target, 2);
+    assert_eq!(second[2].links[1].node.as_deref(), Some("Z"));
+    c.dispatch_action(crate::Undo);
+    assert_eq!(graphs(c), first);
+    c.dispatch_action(crate::Undo);
+    assert_eq!(graphs(c), original);
+    c.dispatch_action(crate::Redo);
+    assert_eq!(graphs(c), first);
+}
+
+#[gpui::test]
+fn reconnect_flowchart_by_dragging_handles(cx: &mut TestAppContext) {
+    use crate::drawing::Item;
+    let src = "flowchart LR\nA[Alpha] --> B[Beta]\nC[Gamma]\nD[Delta]\n";
+    let (v, c) = open(cx, Document::from_source(None, src.to_owned()));
+    let center = |c: &mut gpui::VisualTestContext, item: Item| {
+        v.update_in(c, |v, w, _| v.item_center(&item, w).unwrap())
+    };
+    let edge = center(c, Item::Edge(0));
+    c.simulate_click(edge, Modifiers::none());
+    c.run_until_parked();
+    let handles = |c: &mut gpui::VisualTestContext| {
+        v.update_in(c, |v, w, _| v.connection_handles(w).unwrap())
+    };
+    let [a, b] = handles(c);
+    let target = center(c, Item::Node("C".into()));
+    c.simulate_mouse_down(a, MouseButton::Left, Modifiers::none());
+    c.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+    c.simulate_keystrokes("escape");
+    c.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+    assert_eq!(source(&v, c), src);
+    c.simulate_click(edge, Modifiers::none());
+    drag_link(c, b, target);
+    let first = source(&v, c);
+    assert!(first.contains("A[Alpha] --> C"), "{first}");
+    assert!(first.contains("B[Beta]"));
+    let start = handles(c)[0];
+    let next = center(c, Item::Node("D".into()));
+    drag_link(c, start, next);
+    let second = source(&v, c);
+    assert!(second.contains("D --> C"), "{second}");
+    c.dispatch_action(crate::Undo);
+    assert_eq!(source(&v, c), first);
+    c.dispatch_action(crate::Undo);
+    assert_eq!(source(&v, c), src);
+    c.dispatch_action(crate::Redo);
+    assert_eq!(source(&v, c), first);
+}

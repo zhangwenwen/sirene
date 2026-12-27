@@ -1662,6 +1662,13 @@ impl Render for Viewer {
             }
             _ => None,
         };
+        let handles = self.connection_handles(window);
+        let reconnect = match self.drag {
+            Some(Drag::Reconnect { start, at, .. }) => Some((start, at)),
+            _ => None,
+        };
+        let drop_highlight =
+            reconnect.and_then(|(start, at)| self.reconnect_highlight(start, at, window));
         let controls = self.folds.controls.clone();
         let (zoom, pan, fit) = (self.zoom, self.pan, self.fit_pending);
         let viewport = self.viewport.clone();
@@ -1795,6 +1802,44 @@ impl Render for Viewer {
                         }
                         if let Some((from, to)) = band {
                             paint::line(from, to, accent, window);
+                        }
+                        if let Some(mut ends) = handles {
+                            let ink = if wire.is_some() {
+                                gpui::rgb(0xf28c28).into()
+                            } else {
+                                accent
+                            };
+                            if let Some((start, cursor)) = reconnect {
+                                if let Some(area) = drop_highlight {
+                                    window.paint_quad(gpui::quad(
+                                        area,
+                                        3.,
+                                        gpui::transparent_black(),
+                                        2.5,
+                                        ink,
+                                        gpui::BorderStyle::Solid,
+                                    ));
+                                }
+                                ends[usize::from(!start)] = cursor;
+                                paint::line(ends[0], ends[1], ink, window);
+                            }
+                            for (i, p) in ends.into_iter().enumerate() {
+                                let r = px(6.);
+                                let area =
+                                    Bounds::new(p - gpui::point(r, r), gpui::size(r * 2., r * 2.));
+                                window.paint_quad(gpui::quad(
+                                    area,
+                                    r,
+                                    if i == 0 {
+                                        paint::color(theme.background)
+                                    } else {
+                                        ink
+                                    },
+                                    2.,
+                                    ink,
+                                    gpui::BorderStyle::Solid,
+                                ));
+                            }
                         }
                         if !hide_map && let Some(map) = board.map_content(&scene, view, zoom) {
                             let camera = if board.enabled() {

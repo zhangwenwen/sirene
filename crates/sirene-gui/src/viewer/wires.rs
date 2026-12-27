@@ -110,7 +110,7 @@ impl Viewer {
         let Some((j, header)) = self.board_hit(at) else {
             return;
         };
-        let camera = Board::camera(self.frame(), self.zoom, self.pan);
+        let target_node = self.target_at(j, header, at);
         let Some(p) = &mut self.doc.project else {
             return;
         };
@@ -119,26 +119,6 @@ impl Viewer {
             return;
         }
         let g = &p.graphs[j];
-        let tile = &self.board.tiles[j];
-        let origin = camera.map(tile.origin);
-        let pos = Pt::new(
-            f32::from(at.x - origin.x) / self.zoom,
-            f32::from(at.y - origin.y) / self.zoom,
-        );
-        let target_node = if !header
-            && !g.card()
-            && sirene_core::diagram::Kind::of_lang(&g.source, Some(g.lang()))
-                == sirene_core::diagram::Kind::Flowchart
-        {
-            let chart = sirene_core::flowchart::parse(&g.source).lower().flowchart;
-            match tile.scene.hit(pos, 2. / self.zoom) {
-                Some(Owner::Node(n)) => chart.nodes.get(n).map(|n| n.id.clone()),
-                Some(Owner::Cluster(k)) => chart.subgraphs.get(k).map(|g| g.id.clone()),
-                _ => None,
-            }
-        } else {
-            None
-        };
         let kind = if g.card() { "annotation" } else { "reference" };
         let before = Wiring::capture(p);
         p.assign_ids();
@@ -159,6 +139,152 @@ impl Viewer {
             });
         self.select(Vec::new(), cx);
         self.wire = Some((i, k));
+        self.commit_links(before, w, cx);
+    }
+
+    fn target_at(&self, j: usize, header: bool, at: Screen) -> Option<String> {
+        let camera = Board::camera(self.frame(), self.zoom, self.pan);
+        let g = self.doc.project.as_ref()?.graphs.get(j)?;
+        let tile = &self.board.tiles[j];
+        let origin = camera.map(tile.origin);
+        let pos = Pt::new(
+            f32::from(at.x - origin.x) / self.zoom,
+            f32::from(at.y - origin.y) / self.zoom,
+        );
+        if !header
+            && !g.card()
+            && sirene_core::diagram::Kind::of_lang(&g.source, Some(g.lang()))
+                == sirene_core::diagram::Kind::Flowchart
+        {
+            let chart = sirene_core::flowchart::parse(&g.source).lower().flowchart;
+            match tile.scene.hit(pos, 2. / self.zoom) {
+                Some(Owner::Node(n)) => chart.nodes.get(n).map(|n| n.id.clone()),
+                Some(Owner::Cluster(k)) => chart.subgraphs.get(k).map(|g| g.id.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Highlight only the candidate under the pointer. Hit-test cached scenes
+    /// during the drag and resolve source IDs once on release.
+    pub(super) fn reconnect_highlight(
+        &mut self,
+        start: bool,
+        at: Screen,
+        w: &Window,
+    ) -> Option<Bounds<Pixels>> {
+        if !self.viewport.get().contains(&at) {
+            return None;
+        }
+        let (scene, placement, slop) = if let Some((i, k)) = self.wire {
+            let (j, header) = self.board_hit(at)?;
+            let p = self.doc.project.as_ref()?;
+            let target = p.graphs.get(i)?.links.get(k)?.target;
+            let g = p.graphs.get(j)?;
+            if (start && g.id == Some(target)) || (!start && i == j) {
+                return None;
+            }
+            let tile = &self.board.tiles[j];
+            let camera = Board::camera(self.frame(), self.zoom, self.pan);
+            let bounds = tile.bounds(&camera);
+            if header
+                || g.card()
+                || sirene_core::diagram::Kind::of_lang(&g.source, Some(g.lang()))
+                    != sirene_core::diagram::Kind::Flowchart
+            {
+                return Some(bounds);
+            }
+            (
+                tile.scene.clone(),
+                Placement {
+                    origin: camera.map(tile.origin),
+                    zoom: self.zoom,
+                },
+                2.,
+            )
+        } else {
+            if self.board.enabled()
+                && !self.focused_group()
+                && self.board_hit(at) != Some((self.board.active, false))
+            {
+                return None;
+            }
+            (self.scene(w), self.placement(w), 4.)
+        };
+        let delta = at - placement.origin;
+        let pos = Pt::new(
+            f32::from(delta.x) / placement.zoom,
+            f32::from(delta.y) / placement.zoom,
+        );
+        if let Some(owner @ (Owner::Node(_) | Owner::Cluster(_))) =
+            scene.hit(pos, slop / placement.zoom)
+        {
+            let (a, b) = scene.bounds(owner)?;
+            return Some(Bounds::from_corners(placement.map(a), placement.map(b)));
+        }
+        self.wire?;
+        let (j, _) = self.board_hit(at)?;
+        Some(self.board.tiles[j].bounds(&Board::camera(self.frame(), self.zoom, self.pan)))
+    }
+
+    pub(crate) fn reconnect_wire(
+        &mut self,
+        (i, k): (usize, usize),
+        start: bool,
+        at: Screen,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((j, header)) = self.board_hit(at) else {
+            return;
+        };
+        let anchor = self.target_at(j, header, at);
+        let Some(p) = &mut self.doc.project else {
+            return;
+        };
+        let Some(mut link) = p.graphs.get(i).and_then(|g| g.links.get(k)).cloned() else {
+            return;
+        };
+        let Some(old_target) = p.graphs.iter().position(|g| g.id == Some(link.target)) else {
+            return;
+        };
+        let (from, to) = if start { (j, old_target) } else { (i, j) };
+        if from == to {
+            return;
+        }
+        if start {
+            link.node = anchor;
+        } else {
+            link.target_node = anchor;
+        }
+        if let Some(id) = p.graphs[to].id {
+            link.target = id;
+            if p.graphs[from]
+                .links
+                .iter()
+                .enumerate()
+                .any(|(n, l)| (from, n) != (i, k) && same_ends(l, &link))
+            {
+                self.notice = Some("This connection already exists".into());
+                return;
+            }
+            if from == i && link == p.graphs[i].links[k] {
+                return;
+            }
+        }
+        let before = Wiring::capture(p);
+        p.assign_ids();
+        let Some(id) = p.graphs[to].id else { return };
+        link.target = id;
+        if from == i {
+            p.graphs[i].links[k] = link;
+        } else {
+            p.graphs[i].links.remove(k);
+            self.wire = Some((from, p.graphs[from].links.len()));
+            p.graphs[from].links.push(link);
+        }
         self.commit_links(before, w, cx);
     }
 

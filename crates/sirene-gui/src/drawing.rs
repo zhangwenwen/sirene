@@ -43,6 +43,11 @@ pub(crate) enum Change {
 
 /// A pointer drag on the drawing.
 pub(crate) enum Drag {
+    Reconnect {
+        start: bool,
+        origin: Point<Pixels>,
+        at: Point<Pixels>,
+    },
     Wire {
         node: Option<String>,
         start: Point<Pixels>,
@@ -487,6 +492,20 @@ impl Viewer {
             cx.notify();
             return;
         }
+        if let Some(ends) = self.connection_handles(window)
+            && let Some(index) = ends.iter().position(|p| {
+                let d = *p - e.position;
+                f32::from(d.x).hypot(f32::from(d.y)) <= 9.
+            })
+        {
+            self.drag = Some(Drag::Reconnect {
+                start: index == 0,
+                origin: e.position,
+                at: e.position,
+            });
+            cx.notify();
+            return;
+        }
         if self.batch_press(e, cx) {
             return;
         }
@@ -749,7 +768,9 @@ impl Viewer {
                 self.invalidate_drawing();
                 self.anchor_group(&id, corner, next, window);
             }
-            Some(Drag::Wire { at, .. } | Drag::Connect { at, .. }) => *at = e.position,
+            Some(Drag::Reconnect { at, .. } | Drag::Wire { at, .. } | Drag::Connect { at, .. }) => {
+                *at = e.position
+            }
             Some(Drag::Tile { last, moved }) => {
                 *moved |= e.position != *last;
                 let delta = e.position - *last;
@@ -796,6 +817,16 @@ impl Viewer {
                 window.set_window_title(&self.doc.title());
                 cx.notify();
             }
+        }
+        if let Some(Drag::Reconnect { start, origin, .. }) = drag {
+            cx.notify();
+            let delta = e.position - origin;
+            if self.viewport.get().contains(&e.position)
+                && f32::from(delta.x).hypot(f32::from(delta.y)) > DRAG
+            {
+                self.finish_reconnect(start, e.position, window, cx);
+            }
+            return;
         }
         if let Some(Drag::Wire { node, .. }) = drag {
             self.finish_wire(node, e.position, window, cx);
@@ -923,6 +954,94 @@ impl Viewer {
             }
         }
         cx.notify();
+    }
+
+    /// Use the actual painted line, not its bounding rectangle or label.
+    pub(crate) fn connection_handles(&mut self, w: &Window) -> Option<[Point<Pixels>; 2]> {
+        if let Some(key) = self.wire {
+            let camera = crate::board::Board::camera(self.frame(), self.zoom, self.pan);
+            return self.board.link_handles(key, &camera);
+        }
+        let [Item::Edge(i)] = self.selection.as_slice() else {
+            return None;
+        };
+        let i = *i;
+        if !self.doc.takes_shapes() || self.doc.read_only().is_some() {
+            return None;
+        }
+        let at = self.placement(w);
+        use sirene_core::scene::{Primitive, Segment};
+        self.scene(w)
+            .elements
+            .iter()
+            .rev()
+            .filter(|e| e.owner == Owner::Edge(i))
+            .find_map(|e| {
+                let Primitive::Path {
+                    segments,
+                    stroke: Some(_),
+                    fill: None,
+                    ..
+                } = &e.primitive
+                else {
+                    return None;
+                };
+                let Segment::Move(a) = segments.first()? else {
+                    return None;
+                };
+                let b = match segments.last()? {
+                    Segment::Line(p)
+                    | Segment::Arc { to: p, .. }
+                    | Segment::Cubic { to: p, .. } => p,
+                    _ => return None,
+                };
+                Some([at.map(*a), at.map(*b)])
+            })
+    }
+
+    fn finish_reconnect(
+        &mut self,
+        start: bool,
+        at: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(key) = self.wire {
+            self.reconnect_wire(key, start, at, w, cx);
+            return;
+        }
+        let [Item::Edge(index)] = self.selection.as_slice() else {
+            return;
+        };
+        let index = *index;
+        if !self.doc.takes_shapes()
+            || (self.board.enabled()
+                && !self.focused_group()
+                && self.board_hit(at) != Some((self.board.active, false)))
+        {
+            return;
+        }
+        let id = match self.item_at(at, w) {
+            Some(Item::Node(id)) => id,
+            None => match self.subgraph_at(at, w) {
+                Some(id) => id,
+                None => return,
+            },
+            _ => return,
+        };
+        let Some(e) = self.doc.chart.edges.get(index) else {
+            return;
+        };
+        if &id == if start { &e.from } else { &e.to } {
+            return;
+        }
+        if let Some(change) = edit::reconnect_edge(&self.doc.source, index, start, &id) {
+            self.apply(change, w, cx);
+            self.select(vec![Item::Edge(index)], cx);
+        } else {
+            self.notice =
+                Some("Cannot reconnect this edge without changing other declarations".into());
+        }
     }
 
     /// The line drawn while connecting: from the middle of the source node to the pointer.
